@@ -1,0 +1,24 @@
+]11;#3C4841
+[Unit]
+Description=Suwayomi-Server (manga extensions for the Kobo Manga Library)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=suwayomi
+Group=suwayomi
+WorkingDirectory=/opt/suwayomi
+Environment=LD_PRELOAD=/opt/suwayomi/bin/catch_abort.so
+ExecStart=/opt/suwayomi/jre/bin/java -Xms64m -Xmx384m -XX:+UseSerialGC -XX:MaxMetaspaceSize=160m -Djava.awt.headless=true -Dsuwayomi.tachidesk.config.server.rootDir=/var/lib/suwayomi/data -Dsuwayomi.tachidesk.config.server.ip=127.0.0.1 -Dsuwayomi.tachidesk.config.server.port=4567 -Dsuwayomi.tachidesk.config.server.initialOpenInBrowserEnabled=false -Dsuwayomi.tachidesk.config.server.systemTrayEnabled=false -jar /opt/suwayomi/bin/Suwayomi-Server.jar
+Restart=on-failure
+RestartSec=20
+MemoryMax=750M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/suwayomi
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+]11;#263238

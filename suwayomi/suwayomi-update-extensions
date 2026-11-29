@@ -1,0 +1,40 @@
+#!/usr/bin/python3 -I
+"""Refresh Suwayomi's extension list and update every installed extension
+that has a new version, so the Kobo always gets current sources."""
+import base64, json, re, sys, time, urllib.request
+
+CONF = "/var/lib/suwayomi/data/server.conf"
+URL = "http://127.0.0.1:4567/api/graphql"
+
+def conf(key):
+    m = re.search(r'^server\.%s = "(.*?)"' % key, open(CONF).read(), re.M)
+    return m.group(1) if m else ""
+
+AUTH = base64.b64encode(("%s:%s" % (conf("authUsername"), conf("authPassword"))).encode()).decode()
+
+def gql(query, variables=None):
+    req = urllib.request.Request(URL, json.dumps({"query": query, "variables": variables or {}}).encode(),
+                                 {"Content-Type": "application/json", "Authorization": "Basic " + AUTH})
+    with urllib.request.urlopen(req, timeout=300) as r:
+        out = json.load(r)
+    if out.get("errors"):
+        raise RuntimeError(out["errors"])
+    return out["data"]
+
+t0 = time.time()
+exts = gql("mutation{fetchExtensions(input:{}){extensions{pkgName name versionName isInstalled hasUpdate isObsolete}}}")[
+    "fetchExtensions"]["extensions"]
+installed = [e for e in exts if e["isInstalled"]]
+todo = [e for e in installed if e["hasUpdate"]]
+print("%d extensions in repo, %d installed, %d to update" % (len(exts), len(installed), len(todo)), flush=True)
+failed = 0
+for i, e in enumerate(todo, 1):
+    try:
+        gql("mutation($p:String!){updateExtension(input:{id:$p,patch:{update:true}}){extension{versionName}}}",
+            {"p": e["pkgName"]})
+        print("[%d/%d] updated %s" % (i, len(todo), e["name"]), flush=True)
+    except Exception as err:  # keep going, report at the end
+        failed += 1
+        print("[%d/%d] FAILED %s: %s" % (i, len(todo), e["name"], err), flush=True)
+print("done in %.0fs, %d failed" % (time.time() - t0, failed), flush=True)
+sys.exit(1 if failed else 0)

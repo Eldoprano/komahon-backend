@@ -1,0 +1,78 @@
+#!/usr/bin/python3 -I
+"""AVIF -> JPEG on the fly in front of Suwayomi, for e-readers that cannot
+decode AVIF (KOReader). Caddy maps https://<host>/jpeg/<path> here with the
+/jpeg prefix stripped; <path> must be a Suwayomi /api/v1/ image URL. The
+client's Authorization header is passed through, so Suwayomi still checks
+the login. Anything that is not AVIF is returned unchanged."""
+import http.server, os, subprocess, sys, tempfile, time, urllib.error, urllib.request
+
+UPSTREAM = "http://127.0.0.1:4567"
+LISTEN = ("127.0.0.1", 4568)
+MAX_BYTES = 32 * 1024 * 1024
+QUALITY = "82"
+
+
+def is_avif(head):
+    return head[4:8] == b"ftyp" and head[8:12] in (b"avif", b"avis")
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "suwayomi-jpeg-proxy/1"
+
+    def log_message(self, fmt, *args):
+        sys.stdout.write("%s %s\n" % (self.address_string(), fmt % args))
+        sys.stdout.flush()
+
+    def fail(self, code, msg):
+        body = msg.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = self.path
+        if not path.startswith("/api/v1/") or ".." in path or "\\" in path:
+            return self.fail(404, "not an image path")
+        req = urllib.request.Request(UPSTREAM + path)
+        for h in ("Authorization", "Cookie"):
+            if self.headers.get(h):
+                req.add_header(h, self.headers[h])
+        t0 = time.time()
+        try:
+            with urllib.request.urlopen(req, timeout=90) as r:
+                data = r.read(MAX_BYTES + 1)
+                ctype = r.headers.get("Content-Type", "application/octet-stream")
+        except urllib.error.HTTPError as e:
+            return self.fail(e.code, "upstream HTTP %d" % e.code)
+        except Exception as e:
+            return self.fail(502, "upstream error: %s" % e)
+        if len(data) > MAX_BYTES:
+            return self.fail(502, "image too large")
+        if is_avif(data[:16]):
+            with tempfile.TemporaryDirectory() as tmp:
+                src, dst = os.path.join(tmp, "in.avif"), os.path.join(tmp, "out.jpg")
+                with open(src, "wb") as f:
+                    f.write(data)
+                try:
+                    subprocess.run(["avifdec", "-q", QUALITY, src, dst], check=True, timeout=60,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                except Exception as e:
+                    return self.fail(502, "AVIF conversion failed: %s" % e)
+                with open(dst, "rb") as f:
+                    data = f.read()
+                ctype = "image/jpeg"
+            self.log_message("converted %s in %.2fs", path, time.time() - t0)
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "private, max-age=86400")
+        self.end_headers()
+        self.wfile.write(data)
+
+
+if __name__ == "__main__":
+    http.server.ThreadingHTTPServer.daemon_threads = True
+    print("listening on %s:%d" % LISTEN, flush=True)
+    http.server.ThreadingHTTPServer(LISTEN, Handler).serve_forever()

@@ -1,0 +1,10 @@
+]11;#3C4841
+[Unit]
+Description=Update installed Suwayomi extensions
+After=suwayomi.service
+Requires=suwayomi.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/suwayomi-update-extensions
+TimeoutStartSec=30min
+]11;#263238

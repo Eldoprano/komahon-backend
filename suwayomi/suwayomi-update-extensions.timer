@@ -1,0 +1,11 @@
+]11;#3C4841
+[Unit]
+Description=Update Suwayomi extensions every 6 hours
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=6h
+RandomizedDelaySec=15min
+Persistent=true
+[Install]
+WantedBy=timers.target
+]11;#263238

@@ -1,0 +1,18 @@
+[Unit]
+Description=AVIF to JPEG converter in front of Suwayomi (for e-readers)
+After=suwayomi.service
+
+[Service]
+User=suwayomi
+Group=suwayomi
+ExecStart=/usr/local/bin/suwayomi-jpeg-proxy
+Restart=on-failure
+RestartSec=10
+MemoryMax=200M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
