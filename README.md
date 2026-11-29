@@ -30,16 +30,27 @@ return { log_url = "https://your.server/api/hub/public/logs" }
 
 ## logs/: device logs
 
-Three files go into an existing PocketBase (0.30): `pb_hooks/hub_logs.js`,
-`pb_hooks/hub_logs.pb.js`, `pb_migrations/1790400000_device_logs.js`.
+These go into an existing PocketBase (0.30): `pb_hooks/hub_logs.js`,
+`pb_hooks/hub_logs.pb.js`, and the migrations in `pb_migrations/`.
 
 - `POST /api/hub/public/logs` body `{app, version, device, info, log}` →
   `{code, expires}`. Codes look like `KH-7Q4M` (no 0/O/1/I/L).
-- Limits: body 1 MB, log trimmed to its last 600 KB, info 16 KB, 300 MB for
-  all logs together. Per IP (only a sha256 is stored): 6 an hour, 20 a day,
-  plus a PocketBase rate-limit rule (10 an hour for guests). PocketBase must
-  trust the reverse proxy's `X-Forwarded-For` (Settings → Trusted proxy), or
-  every upload counts as the proxy's IP.
+- Limits: body 1 MB (`Content-Length` required), log trimmed to its last
+  600 KB, info 16 KB, 300 MB for all logs together, 60 uploads an hour from
+  anywhere, and per IP 6 an hour and 20 a day. PocketBase must trust the
+  reverse proxy's `X-Forwarded-For` (Settings → Trusted proxy), or every
+  upload counts as the proxy's IP.
+- **No IP address is stored**, not even hashed (an IPv4 hash is reversed in
+  seconds). The per-IP counter lives in PocketBase's in-memory store and is
+  gone on restart. The upload route is left out of PocketBase's request log
+  (`skipSuccessActivityLog`), and refusals are plain responses rather than
+  errors, so they are not logged either. Migration `1790500000` dropped the
+  old `ip_hash` column, PocketBase's own rate-limit rule for the route (its
+  refusals were logged with the IP), and earlier uploads' request-log entries.
+  Reading a log (`/api/hub/logs/...`) is logged as usual.
+- The app removes personal data before sending: manga titles and ids, file
+  names, URL paths, the user's server names, usernames, emails, IP and MAC
+  addresses (`logreport.lua` in the app).
 - The server masks `Authorization`/`Cookie` lines, bearer tokens,
   `?token=`-style values and `user:pass@` again; the app already did.
 - Reading is owner-only. The `device_logs` collection has every rule null.
@@ -48,10 +59,12 @@ Three files go into an existing PocketBase (0.30): `pb_hooks/hub_logs.js`,
   sign-in cookie of a hub page on the same PocketBase (its `hub_lib.js`,
   when present). The PocketBase dashboard shows the collection too.
 - Cron `hub_logs_cleanup` (hourly) deletes logs older than 30 days.
-- Test (isolated temp data dir, 32 checks, includes migration rollback):
+- Test (isolated temp data dir, starts from the 1790400000 state, 40 checks,
+  includes both migrations' rollback):
   `timeout 120 python3 logs/test_device_logs.py /path/to/pocketbase-0.30 [HUB_HOOKS_DIR]`
 - Deploy: `logs/deploy_device_logs.sh` (first install; refuses if the files
-  exist), `… update` (hook files only), `… rollback`. Each run stops
+  exist), `… update` (hook files and new migrations; refuses if an applied
+  migration differs), `… rollback`. Each run stops
   PocketBase, tars `$PB_DIR` next to it, installs and starts it again.
 
 ## suwayomi/: Suwayomi-Server for the app

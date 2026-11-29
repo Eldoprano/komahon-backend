@@ -98,6 +98,10 @@ proc = None
 try:
     subprocess.run([PB, "superuser", "upsert", "t@example.test", "test-password-123", "--dir=" + str(data)],
                    check=True, stdout=log, stderr=log)
+    # Phase 1, as deployed on 2026-11-29: only the first migration, plus an
+    # earlier upload's request-log entry that holds an IP.
+    NO_IP = "1790500000_device_logs_no_ip.js"
+    (migs / NO_IP).rename(root / NO_IP)
     proc = start()
     s, auth = jreq("/api/collections/_superusers/auth-with-password", {"identity": "t@example.test", "password": "test-password-123"})
     token = auth["token"]
@@ -105,11 +109,33 @@ try:
     s, _ = jreq("/api/settings", {"trustedProxy": {"headers": ["X-Forwarded-For"], "useLeftmostIP": False}},
                 token=token, method="PATCH")
     assert s == 200, "could not set trustedProxy"
+    s, old = upload("192.0.2.50", "uploaded before the no-IP migration")
+    assert s == 200, old
+    proc.terminate(); proc.wait(timeout=10)
+    aux = sqlite3.connect(data / "auxiliary.db")
+    aux.execute("INSERT INTO _logs (id, level, message, data, created) VALUES "
+                "('oldlogentry0001', 0, 'POST /api/hub/public/logs', ?, '2026-11-29 19:00:00.000Z')",
+                (json.dumps({"url": "/api/hub/public/logs", "method": "POST", "status": 200, "remoteIP": "192.0.2.50",
+                             "userIP": "192.0.2.50"}),))
+    aux.commit(); aux.close()
+    (root / NO_IP).rename(migs / NO_IP)
+    proc = start()
+    dbc = sqlite3.connect(data / "data.db")
+    cols = [r[1] for r in dbc.execute("PRAGMA table_info(device_logs)")]
+    check("ip_hash" not in cols, "migration drops the ip_hash column")
+    check(not any("idx_device_logs_ip" in (r[0] or "") for r in dbc.execute("SELECT sql FROM sqlite_master WHERE tbl_name='device_logs'")),
+          "and its index")
+    check(dbc.execute("SELECT count(*) FROM device_logs WHERE code=?", (old["code"],)).fetchone()[0] == 1, "earlier logs kept")
+    aux = sqlite3.connect(data / "auxiliary.db")
+    check(aux.execute("SELECT count(*) FROM _logs WHERE data LIKE '%192.0.2.50%'").fetchone()[0] == 0,
+          "earlier uploads' request-log entries (with IPs) deleted")
+    dbc.close(); aux.close()
     s, col = jreq("/api/collections/device_logs", token=token)
     check(s == 200 and all(col[r] is None for r in ["listRule", "viewRule", "createRule", "updateRule", "deleteRule"]),
           "device_logs exists, every rule superuser-only")
     s, settings = jreq("/api/settings", token=token)
-    check(any(r["label"] == "POST /api/hub/public/logs" for r in settings["rateLimits"]["rules"]), "rate-limit rule added")
+    check(not any(r["label"] == "POST /api/hub/public/logs" for r in settings["rateLimits"]["rules"]),
+          "PocketBase's rate-limit rule for uploads removed (its refusals log the IP)")
     check(len(settings["rateLimits"]["rules"]) > 1, "existing rate-limit rules kept")
 
     secret_log = ("start\nAuthorization: Bearer abcdefghijklmnop123\n"
@@ -149,8 +175,7 @@ try:
     s, lst = jreq("/api/hub/logs", token=token)
     check(s == 200 and lst[0]["code"] == code and "log" not in lst[0], "admin list has codes, no log text")
     s, rec = jreq("/api/collections/device_logs/records?filter=" + urllib.request.quote(f"code='{code}'"), token=token)
-    iph = rec["items"][0].get("ip_hash", "")
-    check(len(iph) == 64 and "203.0.113" not in json.dumps(rec), "only a hash of the IP is stored")
+    check("ip_hash" not in rec["items"][0] and "203.0.113" not in json.dumps(rec), "no IP in the stored record")
     check(req("/api/hub/logs/KH-ZZZZ", token=token)[0] == 404, "unknown code 404")
 
     check(upload("203.0.113.2", "   ")[0] == 400, "empty log rejected")
@@ -159,9 +184,6 @@ try:
     except urllib.error.URLError:
         s = 413  # the server may close the connection before reading the whole body
     check(s == 413, "body over 1 MB rejected")
-    big = "x" * (700 * 1024) + "THE END"
-    s, r = upload("203.0.113.4", big)
-    check(s == 413, "log over the cap rejected by Content-Length")
     big = "HEAD" + "x" * (600 * 1024) + "THE END"
     s, r = jreq("/api/hub/public/logs", {"log": big}, ip="203.0.113.4")
     check(s == 200, "log just over 600 KB accepted")
@@ -175,6 +197,32 @@ try:
     check(upload("198.51.100.8", "other ip")[0] == 200, "other IP still allowed")
     s, _ = jreq("/api/hub/public/logs", {"log": "admin"}, token=token, ip="198.51.100.7")
     check(s == 200, "superuser not limited")
+
+    # Global cap: at most 60 uploads an hour from anywhere.
+    n, s = 0, 200
+    while s == 200 and n < 80:
+        s, r = upload(f"198.18.{n // 200}.{n % 200 + 1}", f"cap {n}")
+        n += 1
+    db0 = sqlite3.connect(data / "data.db")
+    recent = db0.execute("SELECT count(*) FROM device_logs WHERE created > strftime('%Y-%m-%d %H:%M:%fZ', 'now', '-1 hour')").fetchone()[0]
+    db0.close()
+    check(s == 429 and "right now" in r["message"] and recent <= 61, f"global hourly cap ({recent} in the last hour)")
+
+    # Nothing about uploads, accepted or refused, in PocketBase's request log.
+    for _ in range(100):  # the request log is written in batches
+        aux = sqlite3.connect(data / "auxiliary.db")
+        rows = aux.execute("SELECT data FROM _logs").fetchall()
+        aux.close()
+        if any("/api/hub/logs/" in r[0] for r in rows):
+            break
+        time.sleep(0.1)
+    time.sleep(1)
+    aux = sqlite3.connect(data / "auxiliary.db")
+    rows = aux.execute("SELECT data FROM _logs").fetchall()
+    aux.close()
+    check(any("/api/hub/logs/" in r[0] for r in rows), "request log is on (other requests are in it)")
+    check(not any("/api/hub/public/logs" in r[0] for r in rows), "uploads not in the request log")
+    check(not any(ip in r[0] for r in rows for ip in ("203.0.113.", "198.51.100.", "198.18.")), "no uploader IP in the request log")
 
     # Age the first log past 30 days and run the cleanup job.
     db = sqlite3.connect(data / "data.db")
@@ -192,6 +240,11 @@ try:
     r = subprocess.run([PB, "migrate", "down", "1", "--dir=" + str(data), "--migrationsDir=" + str(migs)],
                        input="y\n", text=True, capture_output=True)
     db = sqlite3.connect(data / "data.db")
+    check("ip_hash" in [x[1] for x in db.execute("PRAGMA table_info(device_logs)")], "no-IP migration rolls back")
+    db.close()
+    r = subprocess.run([PB, "migrate", "down", "1", "--dir=" + str(data), "--migrationsDir=" + str(migs)],
+                       input="y\n", text=True, capture_output=True)
+    db = sqlite3.connect(data / "data.db")
     check(db.execute("SELECT count(*) FROM _collections WHERE name='device_logs'").fetchone()[0] == 0, "migration down drops the collection")
     print(f"ALL {len(checks)} CHECKS PASSED", flush=True)
 finally:
@@ -202,7 +255,7 @@ finally:
         except Exception:
             proc.kill()
     log.close()
-    if checks and len(checks) < 32:
+    if checks and len(checks) < 40:
         print("server log:", root / "server.log", flush=True)
     else:
         shutil.rmtree(root, ignore_errors=True)

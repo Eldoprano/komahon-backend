@@ -11,7 +11,10 @@ Read README.md first.
   `$PB_SERVICE` (or the Suwayomi units when changing them).
 - **Ask before deploying.** Deploy scripts back up `$PB_DIR` first; keep it
   that way. Add new migrations; never edit applied ones
-  (`1790400000_device_logs.js` is applied).
+  (`1790400000_device_logs.js` and `1790500000_device_logs_no_ip.js` are
+  applied once deployed).
+- **No IP addresses stored**, hashed or not, in records or PocketBase's
+  request log: limits stay in memory, upload refusals are plain responses.
 - **Logs are private.** Never make `device_logs` rules non-null, never print
   a stored log's content in chat beyond what is needed, never commit logs.
 - **Tests run against an isolated temp PocketBase** (`logs/test_device_logs.py`),

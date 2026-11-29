@@ -8,12 +8,19 @@
 // Superuser = Authorization header, or the sign-in cookie of a hub page on the
 // same PocketBase (its hub_lib.js, when present), so the owner can open
 // /api/hub/logs/KH-7Q4M in a browser after signing in.
+//
+// No IP address is stored, not even hashed: the per-IP limit lives in
+// PocketBase's in-memory store (gone on restart), the upload route is left
+// out of PocketBase's request log, and refusals are plain responses (not
+// errors) so they are not logged either.
 
 const KB = 1024, MB = 1024 * KB;
 const MAX_LOG = 600 * KB;          // the plugin sends at most 512 KB
 const MAX_INFO = 16 * KB;
 const PER_IP_HOUR = 6;
 const PER_IP_DAY = 20;
+const ALL_HOUR = 60;               // all uploads together, from anywhere
+const MAX_TRACKED_IPS = 5000;
 const TOTAL_BYTES = 300 * MB;      // all stored logs together
 const KEEP_DAYS = 30;
 const ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";  // no 0/O, 1/I/L
@@ -48,26 +55,54 @@ function count(app, sql, params) {
   return m.n;
 }
 
+function refuse(e, status, message) {
+  return e.json(status, { status: status, message: message, data: {} });
+}
+
+// Per-IP upload times, in memory only. Returns false when over the limit.
+function allowIp(ip, now) {
+  let allowed = true;
+  $app.store().setFunc("komahon_log_ips", (old) => {
+    let map = {};
+    try { map = old ? JSON.parse(old) : {}; } catch (_) {}
+    const out = {};
+    let n = 0;
+    for (const k in map) {
+      const times = map[k].filter((t) => now - t < 86400 * 1000);
+      if (times.length && n < MAX_TRACKED_IPS) { out[k] = times; n++; }
+    }
+    const mine = out[ip] || [];
+    const hour = mine.filter((t) => now - t < 3600 * 1000).length;
+    if (hour >= PER_IP_HOUR || mine.length >= PER_IP_DAY) allowed = false;
+    else { mine.push(now); out[ip] = mine; }
+    return JSON.stringify(out);
+  });
+  return allowed;
+}
+
 function upload(e) {
-  const len = parseInt(e.request.header.get("Content-Length") || "0", 10);
-  if (len > MAX_LOG + MAX_INFO + 8 * KB) throw new ApiError(413, "The log is too big.");
-  const body = e.requestInfo().body || {};
+  // Go reads at most Content-Length bytes, so this bounds the body; chunked
+  // uploads (no length) are refused.
+  const len = e.request.contentLength;
+  if (!(len > 0)) return refuse(e, 411, "Send the log with a Content-Length.");
+  if (len > MB) return refuse(e, 413, "The log is too big.");
+  let body;
+  try { body = e.requestInfo().body || {}; } catch (_) { return refuse(e, 400, "The upload could not be read."); }
   let log = typeof body.log === "string" ? body.log : "";
-  if (!log.trim()) throw new BadRequestError("Nothing to send: the log is empty.");
+  if (!log.trim()) return refuse(e, 400, "Nothing to send: the log is empty.");
   if (log.length > MAX_LOG) log = log.slice(log.length - MAX_LOG);  // keep the end
   let info = body.info && typeof body.info === "object" && !Array.isArray(body.info) ? body.info : {};
   if (JSON.stringify(info).length > MAX_INFO) info = { note: "info dropped: too big" };
 
   const now = Date.now();
-  const ip = $security.sha256(e.realIP() || "?");
-  const admin = isAdmin(e);
-  if (!admin) {
-    const hour = count(e.app, "SELECT count(*) AS n FROM device_logs WHERE ip_hash={:ip} AND created > {:t}", { ip, t: sqlTime(now - 3600 * 1000) });
-    const day = count(e.app, "SELECT count(*) AS n FROM device_logs WHERE ip_hash={:ip} AND created > {:t}", { ip, t: sqlTime(now - 86400 * 1000) });
-    if (hour >= PER_IP_HOUR || day >= PER_IP_DAY) throw new ApiError(429, "Too many logs sent from here. Try again later.");
-    if (count(e.app, "SELECT COALESCE(SUM(size), 0) AS n FROM device_logs") + log.length > TOTAL_BYTES) {
-      throw new ApiError(507, "Log storage is full right now. Try again later.");
+  if (!isAdmin(e)) {
+    if (count(e.app, "SELECT count(*) AS n FROM device_logs WHERE created > {:t}", { t: sqlTime(now - 3600 * 1000) }) >= ALL_HOUR) {
+      return refuse(e, 429, "Too many logs right now. Try again in an hour.");
     }
+    if (count(e.app, "SELECT COALESCE(SUM(size), 0) AS n FROM device_logs") + log.length > TOTAL_BYTES) {
+      return refuse(e, 507, "Log storage is full right now. Try again later.");
+    }
+    if (!allowIp(e.realIP() || "?", now)) return refuse(e, 429, "Too many logs sent from here. Try again later.");
   }
 
   let code = "";
@@ -84,13 +119,12 @@ function upload(e) {
       rec.set("info", info);
       rec.set("log", redact(log));
       rec.set("size", log.length);
-      rec.set("ip_hash", ip);
       app.save(rec);
       code = c;
       return;
     }
-    throw new ApiError(503, "Could not make a code. Try again.");
   });
+  if (!code) return refuse(e, 503, "Could not make a code. Try again.");
   e.app.logger().info("device log received", "code", code, "bytes", log.length);
   return e.json(200, { code, expires: sqlTime(now + KEEP_DAYS * 86400 * 1000) });
 }
