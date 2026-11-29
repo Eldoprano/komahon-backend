@@ -40,20 +40,34 @@ fi
 umask 077
 CFG=$(mktemp)
 trap 'rm -f "$CFG"' EXIT
-PUBLIC_URL=$PUBLIC_URL ANILIST_CLIENT_ID=${ANILIST_CLIENT_ID:-} ANILIST_CLIENT_SECRET=${ANILIST_CLIENT_SECRET:-} \
-MAL_CLIENT_ID=${MAL_CLIENT_ID:-} MAL_CLIENT_SECRET=${MAL_CLIENT_SECRET:-} python3 - "$CFG" <<'EOF'
+PUBLIC_URL=$PUBLIC_URL \
+ANILIST_CLIENT_ID=${ANILIST_CLIENT_ID:-} ANILIST_CLIENT_SECRET=${ANILIST_CLIENT_SECRET:-} \
+MAL_CLIENT_ID=${MAL_CLIENT_ID:-} MAL_CLIENT_SECRET=${MAL_CLIENT_SECRET:-} \
+SHIKIMORI_CLIENT_ID=${SHIKIMORI_CLIENT_ID:-} SHIKIMORI_CLIENT_SECRET=${SHIKIMORI_CLIENT_SECRET:-} \
+SHIKIMORI_APP_NAME=${SHIKIMORI_APP_NAME:-} \
+BANGUMI_CLIENT_ID=${BANGUMI_CLIENT_ID:-} BANGUMI_CLIENT_SECRET=${BANGUMI_CLIENT_SECRET:-} \
+KITSU_PHONE_LOGIN=${KITSU_PHONE_LOGIN:-} MANGAUPDATES_PHONE_LOGIN=${MANGAUPDATES_PHONE_LOGIN:-} \
+python3 - "$CFG" <<'EOF'
 import json, os, sys
-cfg = {"public_url": os.environ["PUBLIC_URL"].rstrip("/")}
-for p in ("anilist", "mal"):
-    cid = os.environ[p.upper() + "_CLIENT_ID"].strip()
-    if cid:
-        cfg[p] = {"client_id": cid, "client_secret": os.environ[p.upper() + "_CLIENT_SECRET"].strip()}
-if "anilist" in cfg and not cfg["anilist"]["client_secret"]:
-    sys.exit("ANILIST_CLIENT_SECRET is empty (AniList's code grant needs it)")
+env = lambda k: os.environ.get(k, "").strip()
+cfg = {"public_url": env("PUBLIC_URL").rstrip("/")}
+for p in ("anilist", "mal", "shikimori", "bangumi"):
+    cid, secret = env(p.upper() + "_CLIENT_ID"), env(p.upper() + "_CLIENT_SECRET")
+    if not cid:
+        continue
+    if p != "mal" and not secret:
+        sys.exit(p.upper() + "_CLIENT_SECRET is empty (the server exchanges the code with it)")
+    cfg[p] = {"client_id": cid, "client_secret": secret}
+if "shikimori" in cfg:
+    cfg["shikimori"]["app_name"] = env("SHIKIMORI_APP_NAME") or "KomaHon"
+for p in ("kitsu", "mangaupdates"):
+    if env(p.upper() + "_PHONE_LOGIN").lower() in ("1", "yes", "true"):
+        cfg[p] = {"enabled": True}
 if not cfg["public_url"].startswith("https://"):
     sys.exit("PUBLIC_URL must start with https://")
 open(sys.argv[1], "w").write(json.dumps(cfg, indent=2))
-print("login relay config: " + (", ".join(p for p in ("anilist", "mal") if p in cfg) or "no provider set up"), file=sys.stderr)
+on = [p for p in ("anilist", "mal", "shikimori", "bangumi", "kitsu", "mangaupdates") if p in cfg]
+print("login relay config: " + (", ".join(on) or "no tracker set up"), file=sys.stderr)
 EOF
 
 echo "[1/5] staging files on $SSH_HOST" >&2

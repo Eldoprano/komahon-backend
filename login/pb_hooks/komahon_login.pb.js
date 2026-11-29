@@ -1,8 +1,9 @@
 /// <reference path="../pb_data/types.d.ts" />
 // Tracker login relay (KomaHon "Log in with your phone"). The e-reader asks
-// for a session and shows a QR code; the phone logs in to AniList or
-// MyAnimeList with this server's registered app; the e-reader picks up the
-// token once. See komahon_login.js.
+// for a session and shows a QR code; the phone logs in to AniList,
+// MyAnimeList, Shikimori or Bangumi with this server's registered app (or types
+// a Kitsu / MangaUpdates login into this server's form); the e-reader picks up
+// the token once. See komahon_login.js.
 //
 // Every route is left out of PocketBase's request log: the callback URL
 // carries the OAuth code and the poll response carries the token. The
@@ -14,7 +15,12 @@ routerAdd("POST", "/api/komahon/login/poll", (e) => require(`${__hooks}/komahon_
   $apis.skipSuccessActivityLog());
 routerAdd("GET", "/api/komahon/login", (e) => require(`${__hooks}/komahon_login.js`).enter(e),
   $apis.skipSuccessActivityLog());
+routerAdd("POST", "/api/komahon/login/refresh", (e) => require(`${__hooks}/komahon_login.js`).refresh(e),
+  $apis.skipSuccessActivityLog());
 routerAdd("GET", "/api/komahon/login/{code}", (e) => require(`${__hooks}/komahon_login.js`).open(e),
+  $apis.skipSuccessActivityLog());
+// The login form of trackers without a web login (Kitsu, MangaUpdates).
+routerAdd("POST", "/api/komahon/login/{code}", (e) => require(`${__hooks}/komahon_login.js`).submit(e),
   $apis.skipSuccessActivityLog());
 routerAdd("GET", "/api/komahon/oauth/callback", (e) => require(`${__hooks}/komahon_login.js`).callback(e),
   $apis.skipSuccessActivityLog());

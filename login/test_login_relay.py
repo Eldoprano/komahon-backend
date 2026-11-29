@@ -1,6 +1,6 @@
 """Isolated test for the tracker login relay. Empty temp data dir, mock AniList/MAL; never touches production.
 
-usage: timeout 180 python3 test_login_relay.py /path/to/pocketbase-0.30-binary
+usage: timeout 240 python3 test_login_relay.py /path/to/pocketbase-0.30-binary
 Prints each check as it passes and writes them to test-login-relay-results.json as it goes.
 
 The mock provider (a local HTTP server) plays AniList's and MyAnimeList's
@@ -42,6 +42,12 @@ def write_config(**extra):
                     "authorize_url": mock + "/anilist/authorize", "token_url": mock + "/anilist/token"},
         "mal": {"client_id": "malclient1234", "client_secret": "",
                 "authorize_url": mock + "/mal/authorize", "token_url": mock + "/mal/token"},
+        "shikimori": {"client_id": "shikiclient", "client_secret": "shiki-secret-xyz", "app_name": "KomaHon-Test",
+                      "authorize_url": mock + "/shikimori/authorize", "token_url": mock + "/shikimori/token"},
+        "bangumi": {"client_id": "bgm-client", "client_secret": "bgm-secret-xyz",
+                    "authorize_url": mock + "/bangumi/authorize", "token_url": mock + "/bangumi/token"},
+        "kitsu": {"enabled": True, "token_url": mock + "/kitsu/token"},
+        "mangaupdates": {"enabled": True, "token_url": mock + "/mu/login"},
     }
     cfg.update(extra)
     (root / "komahon-login.json").write_text(json.dumps(cfg))
@@ -56,22 +62,33 @@ class Mock(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def do_PUT(self):
+        self.do_POST()
+
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
         ctype = self.headers.get("Content-Type", "")
         fields = json.loads(body) if ctype.startswith("application/json") else dict(urllib.parse.parse_qsl(body))
-        mock_calls.append({"path": self.path, "ctype": ctype, "fields": fields})
+        mock_calls.append({"path": self.path, "ctype": ctype, "fields": fields, "method": self.command,
+                           "ua": self.headers.get("User-Agent", "")})
         n = len(mock_calls)
+        prov = self.path.strip("/").split("/")[0]
         if mock_mode["refuse"]:
             resp, status = {"error": "invalid_grant", "hint": "echo " + fields.get("code", "")}, 400
-        elif self.path == "/anilist/token":
+        elif prov in ("kitsu", "mu") and fields.get("password") != "right-pass":
+            resp, status = {"error": "invalid_grant", "status": "exception", "reason": "bad login"}, 401
+        elif prov == "mu":
+            resp, status = {"status": "success", "context": {"session_token": f"mu-session-token-{n}-{'m' * 30}", "uid": 777}}, 200
+        elif prov == "anilist":
             resp, status = {"token_type": "Bearer", "expires_in": 31536000,
                             "access_token": f"anilist-access-token-{n}-{'a' * 30}"}, 200
         else:
-            resp, status = {"token_type": "Bearer", "expires_in": 2678400,
-                            "access_token": f"mal-access-token-{n}-{'b' * 30}",
-                            "refresh_token": f"mal-refresh-token-{n}-{'c' * 30}"}, 200
+            resp, status = {"token_type": "Bearer", "expires_in": 86400, "created_at": 1790000000, "user_id": 42,
+                            "access_token": f"{prov}-access-token-{n}-{'b' * 30}",
+                            "refresh_token": f"{prov}-refresh-token-{n}-{'c' * 30}"}, 200
         SECRETS.extend(v for k, v in resp.items() if "token" in k and k != "token_type")
+        if prov == "mu" and status == 200:
+            SECRETS.append(resp["context"]["session_token"])
         raw = json.dumps(resp).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -93,13 +110,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 opener = urllib.request.build_opener(NoRedirect)
 
 
-def req(path, body=None, method=None, ip="", token=""):
-    headers = {"Content-Type": "application/json"}
+def req(path, body=None, method=None, ip="", token="", raw=None, ctype="application/json"):
+    headers = {"Content-Type": ctype}
     if ip:
         headers["X-Forwarded-For"] = ip
     if token:
         headers["Authorization"] = token
-    data_ = json.dumps(body).encode() if body is not None else None
+    data_ = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
     r = urllib.request.Request(path if path.startswith("http") else base + path, data=data_, headers=headers, method=method)
     try:
         with opener.open(r, timeout=30) as resp:
@@ -133,8 +150,12 @@ def start_pb():
     raise RuntimeError("startup timeout")
 
 
-def start(provider, ip="203.0.113.1"):
-    return jreq("/api/komahon/login/start", {"provider": provider}, ip=ip)
+_ips = iter(range(1, 250))
+
+
+def start(provider, ip=None):
+    # A new documentation-range IP per session, so the per-IP limit only bites where tested.
+    return jreq("/api/komahon/login/start", {"provider": provider}, ip=ip or f"203.0.113.{next(_ips)}")
 
 
 def poll(sid):
@@ -165,7 +186,7 @@ try:
     assert s == 200, "could not set trustedProxy"
 
     # ---- starting a session
-    check(start("kitsu")[0] == 400, "unknown provider refused")
+    check(start("nosuchtracker")[0] == 400, "unknown provider refused")
     check(jreq("/api/komahon/login/start", None, method="POST")[0] in (200, 400), "empty body does not crash")
     s, a = start("anilist")
     check(s == 200 and len(a["id"]) == 40 and a["id"].isalnum(), "start returns a 40-char device secret")
@@ -234,6 +255,87 @@ try:
     s, p = poll(m["id"])
     check(p["status"] == "done" and p["refresh_token"].startswith("mal-refresh-token-") and p["client_id"] == "malclient1234",
           "poll hands over MAL tokens and the client id for renewals")
+
+    # ---- Shikimori and Bangumi: OAuth with secret, renewals through the relay
+    for prov, secret in (("shikimori", "shiki-secret-xyz"), ("bangumi", "bgm-secret-xyz")):
+        s, k = start(prov)
+        s, loc, q, _ = open_code(k["code"])
+        check(s == 302 and loc.startswith(mock + f"/{prov}/authorize?") and len(q["state"]) == 32
+              and (q.get("scope") == "user_rates") == (prov == "shikimori"), f"{prov}: authorize redirect (Shikimori asks for user_rates)")
+        SECRETS.extend([q["state"], f"{prov}-auth-code"])
+        s, body, _ = callback(code=f"{prov}-auth-code", state=q["state"])
+        call = mock_calls[-1]
+        check(s == 200 and call["path"] == f"/{prov}/token" and call["fields"]["client_secret"] == secret
+              and call["fields"]["code"] == f"{prov}-auth-code", f"{prov}: code exchanged with the secret")
+        if prov == "shikimori":
+            check(call["ua"] == "KomaHon-Test", "shikimori: token request names the app in User-Agent")
+        s, p = poll(k["id"])
+        check(p["status"] == "done" and p["relay_refresh"] is True and p["refresh_token"].startswith(prov)
+              and p["created_at"] == 1790000000 and p["user_id"] == 42 and "client_secret" not in json.dumps(p)
+              and (p.get("app_name") == "KomaHon-Test") == (prov == "shikimori"),
+              f"{prov}: tokens handed over, renewals via the relay, no secret")
+        rt = p["refresh_token"]
+        s, r = jreq("/api/komahon/login/refresh", {"provider": prov, "refresh_token": rt}, ip="203.0.113.20")
+        call = mock_calls[-1]
+        check(s == 200 and r["access_token"].startswith(prov) and r["refresh_token"] != rt
+              and call["fields"]["grant_type"] == "refresh_token" and call["fields"]["refresh_token"] == rt
+              and call["fields"]["client_secret"] == secret
+              and ("redirect_uri" in call["fields"]) == (prov == "bangumi"), f"{prov}: refresh endpoint renews with the secret")
+    mock_mode["refuse"] = True
+    s, r = jreq("/api/komahon/login/refresh", {"provider": "shikimori", "refresh_token": "old-refresh"}, ip="203.0.113.20")
+    mock_mode["refuse"] = False
+    check(s == 401 and "expired" in r["message"], "refresh refused by the provider: 401 log in again")
+    check(jreq("/api/komahon/login/refresh", {"provider": "anilist", "refresh_token": "x"})[0] == 503, "no refresh for AniList")
+    check(jreq("/api/komahon/login/refresh", {"provider": "mal", "refresh_token": "x"})[0] == 503,
+          "no refresh for MAL without a secret (the device renews itself)")
+    check(jreq("/api/komahon/login/refresh", {"provider": "nope", "refresh_token": "x"})[0] == 400, "refresh: unknown provider")
+    statuses = [jreq("/api/komahon/login/refresh", {"provider": "bangumi", "refresh_token": "r"}, ip="198.51.100.30")[0] for _ in range(61)]
+    check(statuses[59] == 200 and statuses[60] == 429, "refresh limited to 60 an hour per IP")
+
+    # ---- Kitsu and MangaUpdates: a login form on the phone, the password goes to the provider once
+    def form(code, **fields):
+        s_, raw, h = req("/api/komahon/login/" + code.replace("-", ""), method="POST", raw=urllib.parse.urlencode(fields).encode(),
+                         ctype="application/x-www-form-urlencoded")
+        return s_, raw.decode(errors="replace"), h
+    SECRETS.extend(["right-pass", "wrong-pass-1"])
+    s, k = start("kitsu")
+    s, raw, h = req("/api/komahon/login/" + k["code"])
+    page_ = raw.decode()
+    check(s == 200 and 'type="password"' in page_ and 'name="username"' in page_ and "does not keep" in page_
+          and h.get("Cache-Control") == "no-store", "kitsu: the QR URL shows a login form (no redirect)")
+    check(poll(k["id"])[1]["opened"] is True, "kitsu: device sees the phone opened the form")
+    s, body, _ = form(k["code"], username="reader@example.org", password="wrong-pass-1")
+    check(s == 401 and "Wrong e-mail or password" in body and 'type="password"' in body, "kitsu: wrong password shows the form again")
+    check(poll(k["id"])[1]["status"] == "pending", "kitsu: still pending after a wrong password")
+    s, body, _ = form(k["code"], username="reader@example.org", password="right-pass")
+    call = mock_calls[-1]
+    check(s == 200 and "Done!" in body and call["fields"]["grant_type"] == "password"
+          and call["fields"]["client_id"].startswith("dd031b32") and call["fields"]["username"] == "reader@example.org",
+          "kitsu: password grant with Kitsu's public client")
+    s, p = poll(k["id"])
+    check(p["status"] == "done" and p["refresh_token"].startswith("kitsu") and "relay_refresh" not in p
+          and "password" not in json.dumps(p) and "reader@example.org" not in json.dumps(p),
+          "kitsu: device gets tokens only (no password, no e-mail)")
+    s, body, _ = form(k["code"], username="x", password="right-pass")
+    check(s == 404, "kitsu: the form is closed after the login")
+    s, k = start("kitsu")
+    results = [form(k["code"], username="a@example.org", password="wrong-pass-1")[0] for _ in range(5)]
+    check(results[:4] == [401] * 4 and results[4] == 400, "kitsu: five wrong passwords end the session")
+    check(poll(k["id"])[1]["status"] == "error", "kitsu: device learns the login failed")
+    s, m = start("mangaupdates")
+    s, body, _ = form(m["code"], username="mu-reader", password="right-pass")
+    call = mock_calls[-1]
+    check(s == 200 and call["method"] == "PUT" and call["ctype"].startswith("application/json")
+          and call["fields"] == {"username": "mu-reader", "password": "right-pass"}, "mangaupdates: JSON login (PUT)")
+    s, p = poll(m["id"])
+    check(p["status"] == "done" and p["access_token"].startswith("mu-session-token") and p["user_id"] == 777,
+          "mangaupdates: session token and user id handed over")
+    s, a2 = start("anilist")
+    check(form(a2["code"], username="x", password="y")[0] == 400, "OAuth trackers have no password form")
+    check(open_code(a2["code"])[0] == 302, "the OAuth session still works after a stray form post")
+    write_config(kitsu={"enabled": False})
+    check(start("kitsu")[0] == 503, "kitsu off unless enabled in the config")
+    write_config()
 
     # ---- the user declines, the provider refuses
     s, d = start("anilist")

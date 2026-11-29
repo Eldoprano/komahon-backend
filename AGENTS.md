@@ -17,7 +17,8 @@ Read README.md first.
   request log: limits stay in memory, upload refusals are plain responses.
 - **Login relay (`login/`) keeps tokens in memory only**, never in a
   collection, file or log line; its routes skip the request log and never
-  throw. The OAuth secrets live in `config.env` and, on the server,
+  throw. Passwords typed into its Kitsu / MangaUpdates form go to that
+  service once and are never stored, logged or put into an error message. The OAuth secrets live in `config.env` and, on the server,
   `$PB_DIR/komahon-login.json` (0600): never print them or commit them.
 - **Logs are private.** Never make `device_logs` rules non-null, never print
   a stored log's content in chat beyond what is needed, never commit logs.

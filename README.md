@@ -7,7 +7,7 @@ works offline with its bundled sources. Each part is independent.
 | folder | what | runs as |
 |---|---|---|
 | `logs/` | *Send logs* endpoint: devices upload a redacted crash log, get a short code (`KH-7Q4M`); only the server owner can read it | PocketBase JS hooks + migration |
-| `login/` | Phone login relay for AniList and MyAnimeList: the e-reader shows a QR code, the user logs in on the phone, the e-reader picks up the token | PocketBase JS hooks (no migration) |
+| `login/` | Phone login relay for the app's trackers (AniList, MyAnimeList, Shikimori, Bangumi, Kitsu, MangaUpdates): the e-reader shows a QR code, the user logs in on the phone, the e-reader picks up the token | PocketBase JS hooks (no migration) |
 | `suwayomi/` | Suwayomi-Server units (any Mihon extension, for the app's Suwayomi bridge), AVIF→JPEG proxy for e-readers, a timer that updates installed extensions | systemd units, small scripts |
 
 The static *extension server* (Lua sources with update notices) is built from
@@ -73,48 +73,71 @@ These go into an existing PocketBase (0.30): `pb_hooks/hub_logs.js`,
 
 ## login/: phone login for trackers
 
-AniList and MyAnimeList only let registered apps log in, and their manual login
-on an e-reader (own client id, paste a long code) is too much for users. This
-relay holds one registered app per service and passes the login to the device:
+Logging in to a tracker on an e-reader is painful: AniList, MyAnimeList,
+Shikimori and Bangumi only let registered apps log in (each user would
+register their own and paste long codes), and Kitsu and MangaUpdates want an
+e-mail and password typed on the e-ink keyboard. This relay holds one
+registered app per service and lets the user log in on their phone:
 
 1. The app asks for a session: `POST /api/komahon/login/start {provider}` →
    `{id, code, url, page, expires_in: 600, interval: 3}`. `id` is the device's
    secret (40 chars, only it can poll); `code` (`ABCD-EFGH`, no 0/O/1/I/L) is
    for people; `url` (`/api/komahon/login/ABCDEFGH`) goes into the QR code.
-2. The phone opens `url` (or `/api/komahon/login` and types the code) and is
-   redirected to AniList / MyAnimeList (code grant; MAL with PKCE "plain").
-3. The provider sends the phone to `/api/komahon/oauth/callback`; the server
-   exchanges the code with its client secret and keeps the token in the session.
-4. The device polls `POST /api/komahon/login/poll {id}` every 3 s and gets the
-   token once (`{status: "done", access_token, refresh_token?, expires_in?,
-   client_id (MAL only)}`); the session is deleted in the same step.
+2. The phone opens `url` (or `/api/komahon/login` and types the code).
+   - **AniList, MyAnimeList, Shikimori, Bangumi**: redirected to the service
+     (code grant; MAL with PKCE "plain"; Shikimori with scope `user_rates`),
+     which sends the phone back to `/api/komahon/oauth/callback`; the server
+     exchanges the code with its client secret.
+   - **Kitsu, MangaUpdates** (no web login for apps): a login form on this
+     server. The server logs in once (Kitsu: password grant with Kitsu's public
+     client, as the app does itself; MangaUpdates: `PUT /v1/account/login`).
+     Five wrong passwords end the session.
+3. The token waits in the session. The device polls
+   `POST /api/komahon/login/poll {id}` every 3 s and gets it once
+   (`{status: "done", access_token, refresh_token?, expires_in?, created_at?,
+   user_id?, client_id? (MAL), app_name? (Shikimori), relay_refresh?}`); the
+   session is deleted in the same step.
+4. Shikimori (1-day tokens), Bangumi (1 week) and MAL when its app has a secret
+   need the client secret to renew: the device calls
+   `POST /api/komahon/login/refresh {provider, refresh_token}` (`relay_refresh`
+   in the done answer). Stateless; 60 an hour per IP. 401 means the service
+   refused (log in again).
 
 - **Nothing is stored.** Sessions, and a token between the phone's login and
   the device's next poll, live only in PocketBase's in-memory store: no
   collection, no migration, nothing on disk, a restart forgets them, and they
   are dropped 10 minutes after creation (also by a cron every minute).
+  **Passwords** typed into the form go to Kitsu / MangaUpdates once and are
+  dropped; the device only gets the token, not the e-mail or password. The
+  form says so. Turn the form on per service (`KITSU_PHONE_LOGIN`,
+  `MANGAUPDATES_PHONE_LOGIN`): it means users trust this server with that
+  password for one request.
 - **Nothing is logged.** Every route skips PocketBase's request log (the
-  callback URL holds the OAuth code, the poll answer holds the token), and
-  handlers never throw (errors are logged with their URL); they answer with
-  plain responses. The PocketBase log gets only "session started" /
-  "token handed over" / "token exchange refused" with the provider name and an
-  HTTP status, never a code, state, token or IP.
+  callback URL holds the OAuth code, the form holds a password, the poll answer
+  holds the token), and handlers never throw (errors are logged with their
+  URL); they answer with plain responses. The PocketBase log gets only
+  "session started" / "token handed over" / "token exchange refused" and the
+  like with the provider name and an HTTP status, never a code, state, token,
+  password or IP.
 - **No IP address is stored.** Starting a session is limited to 10 an hour and
   30 a day per IP (in memory, like `logs/`), 200 an hour from anywhere, and 500
-  live sessions.
+  live sessions; renewals to 60 an hour per IP.
 - A reloaded callback cannot exchange the code twice; a code is useless after
-  pickup or expiry; the client secret never leaves the server. MAL's client id
-  goes to the device because the device renews MAL tokens itself.
+  pickup or expiry; client secrets never leave the server. MAL's client id
+  goes to the device (it is public; without a secret the device renews MAL
+  tokens itself). A state cookie covers providers that drop `state`.
 - The pages for the phone are tiny HTML with `no-store`, `no-referrer` and a
   CSP that allows no scripts.
 - Config: `komahon-login.json` next to `pb_hooks/` (mode 0600), written by the
   deploy script from `config.env`. It is read on every request, so
-  `deploy_login_relay.sh config` changes ids or secrets without a restart.
-- Test (isolated temp PocketBase, mock AniList/MAL, 45 checks: flow, PKCE, state cookie,
-  reloads, cancel, refusal, limits, expiry, restart, nothing in the request log
-  or databases): `timeout 180 python3 login/test_login_relay.py /path/to/pocketbase-0.30`.
+  `deploy_login_relay.sh config` changes ids, secrets or the password forms
+  without a restart.
+- Test (isolated temp PocketBase, mock services, 73 checks: every service,
+  PKCE, renewals, the password form and its limit, state cookie, reloads,
+  cancel, refusals, limits, expiry, restart, nothing in the request log or
+  databases): `timeout 240 python3 login/test_login_relay.py /path/to/pocketbase-0.30`.
   The app repository's `tools/manga-tests/relay_e2e.py` runs the same hooks
-  against the app's real HTTP client and relay code.
+  against the app's real HTTP client and tracker code for all six services.
 - Deploy: `login/deploy_login_relay.sh` (first install; refuses if the files
   exist), `… update`, `… config`, `… rollback`. Install and update stop
   PocketBase, tar `$PB_DIR` next to it, install and start it again.
@@ -125,6 +148,9 @@ Use your own address for `https://your.server`. The redirect URL must match
 exactly, including `https://` and no trailing slash:
 
     https://your.server/api/komahon/oauth/callback
+
+Register only the services you want; the others show their manual login in
+the app.
 
 **AniList**
 
@@ -140,8 +166,9 @@ exactly, including `https://` and no trailing slash:
    and choose **Create ID**.
 2. Fill in the form:
    - App Name: `KomaHon`
-   - App Type: **other** (has no client secret, so devices can renew their
-     tokens themselves; with "web" they could not)
+   - App Type: **other** (no client secret: devices renew their tokens
+     themselves. With "web" you get a secret; put it in `MAL_CLIENT_SECRET`
+     and renewals then go through this server.)
    - App Description: `Updates manga reading progress from KomaHon, a manga app for e-readers.`
    - App Redirect URL: the callback above
    - Homepage URL: your server's address or the app's page
@@ -149,8 +176,29 @@ exactly, including `https://` and no trailing slash:
    - Name / Company Name: your name
    - Purpose of Use: Hobbyist
 3. Accept the API license agreement and submit. Open the new entry with **Edit**:
-   copy its **Client ID** into `config.env` as `MAL_CLIENT_ID`. Leave
-   `MAL_CLIENT_SECRET` empty.
+   copy its **Client ID** into `config.env` as `MAL_CLIENT_ID`.
+
+**Shikimori**
+
+1. Sign in at <https://shikimori.io>, open <https://shikimori.io/oauth/applications>
+   and create a new application.
+2. Name: `KomaHon` (put the same name into `SHIKIMORI_APP_NAME`; Shikimori wants
+   it as the User-Agent). Redirect URI: the callback above. Scopes: tick
+   **user_rates** only. Save.
+3. The application page shows **Client ID** and **Client Secret**: put them into
+   `SHIKIMORI_CLIENT_ID` and `SHIKIMORI_CLIENT_SECRET`.
+
+**Bangumi**
+
+1. Sign in at <https://bgm.tv>, open <https://bgm.tv/dev/app> and create an app
+   (创建应用): name `KomaHon`, type 应用 (application), a short description.
+2. Open the app's settings, set the callback URL (回调地址) to the callback
+   above, and save.
+3. Copy **App ID** and **App Secret** into `BANGUMI_CLIENT_ID` and
+   `BANGUMI_CLIENT_SECRET`.
+
+**Kitsu and MangaUpdates** need no registration: set `KITSU_PHONE_LOGIN=yes`
+and/or `MANGAUPDATES_PHONE_LOGIN=yes` to show the login form on the phone.
 
 **Deploy and point the app at it**
 
@@ -162,7 +210,8 @@ curl -s -X POST -H 'Content-Type: application/json' -d '{"provider":"anilist"}' 
 
 Then add `login_url = "https://your.server/api/komahon/login"` to the app's
 `buildconfig.local.lua` and copy that file next to the plugin on the device.
-Without it the app shows only the manual login.
+Without it the app shows only the manual logins. Trackers the server has not
+set up fall back to the manual login in the app automatically.
 
 ## suwayomi/: Suwayomi-Server for the app
 
