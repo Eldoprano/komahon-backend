@@ -15,9 +15,14 @@ Read README.md first.
   applied once deployed).
 - **No IP addresses stored**, hashed or not, in records or PocketBase's
   request log: limits stay in memory, upload refusals are plain responses.
+- **Login relay (`login/`) keeps tokens in memory only**, never in a
+  collection, file or log line; its routes skip the request log and never
+  throw. The OAuth secrets live in `config.env` and, on the server,
+  `$PB_DIR/komahon-login.json` (0600): never print them or commit them.
 - **Logs are private.** Never make `device_logs` rules non-null, never print
   a stored log's content in chat beyond what is needed, never commit logs.
-- **Tests run against an isolated temp PocketBase** (`logs/test_device_logs.py`),
+- **Tests run against an isolated temp PocketBase** (`logs/test_device_logs.py`,
+  `login/test_login_relay.py`),
   never the live one. They stream `PASS` lines and checkpoint to
   `*-results.json` (untracked).
 - No Modal, no volumes.

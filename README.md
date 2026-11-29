@@ -7,6 +7,7 @@ works offline with its bundled sources. Each part is independent.
 | folder | what | runs as |
 |---|---|---|
 | `logs/` | *Send logs* endpoint: devices upload a redacted crash log, get a short code (`KH-7Q4M`); only the server owner can read it | PocketBase JS hooks + migration |
+| `login/` | Phone login relay for AniList and MyAnimeList: the e-reader shows a QR code, the user logs in on the phone, the e-reader picks up the token | PocketBase JS hooks (no migration) |
 | `suwayomi/` | Suwayomi-Server units (any Mihon extension, for the app's Suwayomi bridge), AVIF→JPEG proxy for e-readers, a timer that updates installed extensions | systemd units, small scripts |
 
 The static *extension server* (Lua sources with update notices) is built from
@@ -25,7 +26,10 @@ In the app, point a build at your server in
 `plugins/mangalibrary.koplugin/buildconfig.local.lua`:
 
 ```lua
-return { log_url = "https://your.server/api/hub/public/logs" }
+return {
+    log_url = "https://your.server/api/hub/public/logs",
+    login_url = "https://your.server/api/komahon/login",   -- login/ below
+}
 ```
 
 ## logs/: device logs
@@ -67,6 +71,99 @@ These go into an existing PocketBase (0.30): `pb_hooks/hub_logs.js`,
   migration differs), `… rollback`. Each run stops
   PocketBase, tars `$PB_DIR` next to it, installs and starts it again.
 
+## login/: phone login for trackers
+
+AniList and MyAnimeList only let registered apps log in, and their manual login
+on an e-reader (own client id, paste a long code) is too much for users. This
+relay holds one registered app per service and passes the login to the device:
+
+1. The app asks for a session: `POST /api/komahon/login/start {provider}` →
+   `{id, code, url, page, expires_in: 600, interval: 3}`. `id` is the device's
+   secret (40 chars, only it can poll); `code` (`ABCD-EFGH`, no 0/O/1/I/L) is
+   for people; `url` (`/api/komahon/login/ABCDEFGH`) goes into the QR code.
+2. The phone opens `url` (or `/api/komahon/login` and types the code) and is
+   redirected to AniList / MyAnimeList (code grant; MAL with PKCE "plain").
+3. The provider sends the phone to `/api/komahon/oauth/callback`; the server
+   exchanges the code with its client secret and keeps the token in the session.
+4. The device polls `POST /api/komahon/login/poll {id}` every 3 s and gets the
+   token once (`{status: "done", access_token, refresh_token?, expires_in?,
+   client_id (MAL only)}`); the session is deleted in the same step.
+
+- **Nothing is stored.** Sessions, and a token between the phone's login and
+  the device's next poll, live only in PocketBase's in-memory store: no
+  collection, no migration, nothing on disk, a restart forgets them, and they
+  are dropped 10 minutes after creation (also by a cron every minute).
+- **Nothing is logged.** Every route skips PocketBase's request log (the
+  callback URL holds the OAuth code, the poll answer holds the token), and
+  handlers never throw (errors are logged with their URL); they answer with
+  plain responses. The PocketBase log gets only "session started" /
+  "token handed over" / "token exchange refused" with the provider name and an
+  HTTP status, never a code, state, token or IP.
+- **No IP address is stored.** Starting a session is limited to 10 an hour and
+  30 a day per IP (in memory, like `logs/`), 200 an hour from anywhere, and 500
+  live sessions.
+- A reloaded callback cannot exchange the code twice; a code is useless after
+  pickup or expiry; the client secret never leaves the server. MAL's client id
+  goes to the device because the device renews MAL tokens itself.
+- The pages for the phone are tiny HTML with `no-store`, `no-referrer` and a
+  CSP that allows no scripts.
+- Config: `komahon-login.json` next to `pb_hooks/` (mode 0600), written by the
+  deploy script from `config.env`. It is read on every request, so
+  `deploy_login_relay.sh config` changes ids or secrets without a restart.
+- Test (isolated temp PocketBase, mock AniList/MAL, 45 checks: flow, PKCE, state cookie,
+  reloads, cancel, refusal, limits, expiry, restart, nothing in the request log
+  or databases): `timeout 180 python3 login/test_login_relay.py /path/to/pocketbase-0.30`.
+  The app repository's `tools/manga-tests/relay_e2e.py` runs the same hooks
+  against the app's real HTTP client and relay code.
+- Deploy: `login/deploy_login_relay.sh` (first install; refuses if the files
+  exist), `… update`, `… config`, `… rollback`. Install and update stop
+  PocketBase, tar `$PB_DIR` next to it, install and start it again.
+
+### Registering the OAuth apps (once, by the server owner)
+
+Use your own address for `https://your.server`. The redirect URL must match
+exactly, including `https://` and no trailing slash:
+
+    https://your.server/api/komahon/oauth/callback
+
+**AniList**
+
+1. Sign in at <https://anilist.co>, open <https://anilist.co/settings/developer>
+   and choose **Create New Client**.
+2. Name: `KomaHon`. Redirect URL: the callback above. Save.
+3. The client list now shows its **ID** (a number) and **Secret**. Put them
+   into `config.env` as `ANILIST_CLIENT_ID` and `ANILIST_CLIENT_SECRET`.
+
+**MyAnimeList**
+
+1. Sign in at <https://myanimelist.net>, open <https://myanimelist.net/apiconfig>
+   and choose **Create ID**.
+2. Fill in the form:
+   - App Name: `KomaHon`
+   - App Type: **other** (has no client secret, so devices can renew their
+     tokens themselves; with "web" they could not)
+   - App Description: `Updates manga reading progress from KomaHon, a manga app for e-readers.`
+   - App Redirect URL: the callback above
+   - Homepage URL: your server's address or the app's page
+   - Commercial / Non-Commercial: Non-Commercial
+   - Name / Company Name: your name
+   - Purpose of Use: Hobbyist
+3. Accept the API license agreement and submit. Open the new entry with **Edit**:
+   copy its **Client ID** into `config.env` as `MAL_CLIENT_ID`. Leave
+   `MAL_CLIENT_SECRET` empty.
+
+**Deploy and point the app at it**
+
+```sh
+login/deploy_login_relay.sh                 # first time; later: update / config
+curl -s -X POST -H 'Content-Type: application/json' -d '{"provider":"anilist"}' \
+  https://your.server/api/komahon/login/start   # {"id":…,"code":"ABCD-EFGH",…}
+```
+
+Then add `login_url = "https://your.server/api/komahon/login"` to the app's
+`buildconfig.local.lua` and copy that file next to the plugin on the device.
+Without it the app shows only the manual login.
+
 ## suwayomi/: Suwayomi-Server for the app
 
 Reference deployment: a Debian VPS with 2 GB RAM. The app's docs
@@ -87,5 +184,5 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now suwayomi suwayomi-jpeg-proxy suwayomi-update-extensions.timer
 ```
 
-History: `logs/` started in the author's website backend (2026-11-29);
+History: `login/` added 2026-11-29; `logs/` started in the author's website backend (2026-11-29);
 `suwayomi/` moved here from the app repository's `tools/suwayomi-vps/`.
