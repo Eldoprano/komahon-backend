@@ -8,6 +8,7 @@ works offline with its bundled sources. Each part is independent.
 |---|---|---|
 | `logs/` | *Send logs* endpoint: devices upload a redacted crash log, get a short code (`KH-7Q4M`); only the server owner can read it | PocketBase JS hooks + migration |
 | `login/` | Phone login relay for the app's trackers (AniList, MyAnimeList, Shikimori, Bangumi, Kitsu, MangaUpdates): the e-reader shows a QR code, the user logs in on the phone, the e-reader picks up the token | PocketBase JS hooks (no migration) |
+| `backup/` | Backup drop: the e-reader shows a QR code, the phone uploads a Mihon backup it encrypted in the browser, the e-reader downloads and restores it, the server deletes it | PocketBase JS hooks (no migration) |
 | `suwayomi/` | Suwayomi-Server units (any Mihon extension, for the app's Suwayomi bridge), AVIF→JPEG proxy for e-readers, a timer that updates installed extensions | systemd units, small scripts |
 
 The static *extension server* (Lua sources with update notices) is built from
@@ -213,6 +214,43 @@ Then add `login_url = "https://your.server/api/komahon/login"` to the app's
 Without it the app shows only the manual logins. Trackers the server has not
 set up fall back to the manual login in the app automatically.
 
+## backup/: restore a backup from the phone
+
+The app's restore screen offers *Upload from your phone*:
+
+1. The e-reader makes a random 256-bit key and asks for a session:
+   `POST /api/komahon/backup/start` → `{id, code, url, expires_in: 900, interval: 3, max_bytes}`.
+   `id` (40 chars) is the e-reader's secret; it shows `url#k=<key>` as a QR code.
+2. The phone opens `/api/komahon/backup/ABCDEFGH` (a page with a file picker;
+   strict CSP, the script is `/api/komahon/backup/app.js`). The browser never
+   sends the `#k=` part, so the server never sees the key. The page checks the
+   file is gzip (Mihon backups are) and at most 20 MB, encrypts it with
+   WebCrypto AES-256-GCM (the session code as additional data) and POSTs
+   `KHB1:<iv>:<ciphertext>` as text. One upload per session.
+3. The e-reader polls `POST /api/komahon/backup/poll {id}` until `uploaded`,
+   downloads it with `GET /api/komahon/backup/fetch` (header `X-KomaHon-Session: <id>`),
+   decrypts it, and calls `POST /api/komahon/backup/done {id}`, which deletes it.
+
+- Uploads are files in `$PB_DIR/komahon-backups/` (0700; env
+  `KOMAHON_BACKUP_DIR` overrides), named at random, never after the session.
+  Sessions live in memory for 15 minutes; a cron job every minute deletes
+  expired uploads and any file no session owns (e.g. after a restart).
+- Limits: 10 sessions per IP per hour, 20 per day, 100 per hour overall, 50
+  open sessions, 300 MB stored, 5 downloads per upload. No IP is stored;
+  routes skip the request log and never throw; upload content is never logged.
+- Config: none of its own. It reads `public_url` from the login relay's
+  `komahon-login.json`, so deploy `login/` first.
+- Test (isolated temp PocketBase, 35 checks: session, page and headers,
+  upload format, one upload, fetch and delete, size cap, expiry, restart
+  cleanup, limits, nothing in the request log or databases):
+  `timeout 240 python3 backup/test_backup_drop.py /path/to/pocketbase-0.30`.
+  The app repository's `tools/manga-tests/backup_e2e.py` runs the same hooks
+  against the app's real HTTP client and decryption (`--wait-browser` checks
+  the page's own WebCrypto code in a browser).
+- Deploy: `backup/deploy_backup_drop.sh` (first install), `… update`,
+  `… rollback`. The app finds it next to `login_url`
+  (`…/api/komahon/backup`), or set `backup_url` in `buildconfig.local.lua`.
+
 ## suwayomi/: Suwayomi-Server for the app
 
 Reference deployment: a Debian VPS with 2 GB RAM. The app's docs
@@ -233,5 +271,5 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now suwayomi suwayomi-jpeg-proxy suwayomi-update-extensions.timer
 ```
 
-History: `login/` added 2026-11-29; `logs/` started in the author's website backend (2026-11-29);
+History: `login/` and `backup/` added 2026-11-29; `logs/` started in the author's website backend (2026-11-29);
 `suwayomi/` moved here from the app repository's `tools/suwayomi-vps/`.

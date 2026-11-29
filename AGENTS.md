@@ -20,10 +20,14 @@ Read README.md first.
   throw. Passwords typed into its Kitsu / MangaUpdates form go to that
   service once and are never stored, logged or put into an error message. The OAuth secrets live in `config.env` and, on the server,
   `$PB_DIR/komahon-login.json` (0600): never print them or commit them.
+- **Backup drop (`backup/`) stores only ciphertext**, for at most 15
+  minutes; the key stays in the QR code's URL fragment. Never log upload
+  content or session ids, and never add a way to read uploads besides the
+  e-reader's fetch.
 - **Logs are private.** Never make `device_logs` rules non-null, never print
   a stored log's content in chat beyond what is needed, never commit logs.
 - **Tests run against an isolated temp PocketBase** (`logs/test_device_logs.py`,
-  `login/test_login_relay.py`),
+  `login/test_login_relay.py`, `backup/test_backup_drop.py`),
   never the live one. They stream `PASS` lines and checkpoint to
   `*-results.json` (untracked).
 - No Modal, no volumes.
