@@ -280,10 +280,33 @@ Reference deployment: a Debian VPS with 2 GB RAM. The app's docs
   the Referer that site expects. The app downloads pages from there first
   and from the server only when that fails, so most image traffic never
   touches the server. Pages behind a local proxy or private address (some
-  extensions, e.g. Hitomi) come back as `null`. This needs Suwayomi on
+  extensions, e.g. Hitomi) come back as `null`.
+  `GET /komahon/v1/covers?ids=1,2,3` does the same for covers, up to 100
+  manga in one request: the app asks once per screen of covers and
+  downloads each from its site, the server's thumbnail being the fallback.
+  Both need Suwayomi on
   PostgreSQL (`server.databaseType = POSTGRESQL`; H2 cannot be read while
   Suwayomi runs) and `python3-psycopg2`; the gate reads the database login
   from `server.conf`, read-only. Needs `python3-graphql-core` (Debian package, 2.x).
+  All readers reach the manga sites from the server's one address, so the
+  gate keeps what Suwayomi asks of them small:
+  - The answer to a fetch mutation is kept in memory and given to everybody
+    who sends the same request: a source's popular or search page for 30
+    minutes, its latest page for 10, a manga's details and chapter list for
+    15, a chapter's page list for 5 (image addresses of some sites expire),
+    the extension list for 10. Readers asking at the same moment wait for
+    the one request on its way. Errors and empty lists are not kept;
+    changing read marks or the library forgets what is kept. At most
+    `FETCH_CACHE_MB` (24) of memory; `0` turns it off.
+  - Per source, at most 2 fetches a second (20 at once) and 5 images a
+    second (60 at once) go on to Suwayomi, for all readers together; images
+    are the pages and covers readers could not download themselves. More
+    than that waits its turn for up to 20 seconds, then gets 503. This
+    needs the database too (to tell a manga's source); without it only
+    browsing and searching are limited.
+  - `komahon-stats` lists per source what still reached the site through
+    the server: fetches passed on and answered from memory, chapters
+    opened, page images and covers the server fetched, requests refused.
   Checks: `uv run --with graphql-core==2.3.2 python3 suwayomi/test_public_gate.py`.
 - `suwayomi-jpeg-proxy` + `.service`: port 4568, mount it at `/jpeg/` on the
   same host (Caddy `handle_path /jpeg/*`); turns AVIF pages into JPEG. On a
@@ -409,7 +432,9 @@ server twice (in from the site, out to the reader), and many readers on
 one server all reach the sites from one address, which some sites slow
 down or block. Page images the app can download from the site itself
 (about 80% in a first test: MangaFire, NHentai, MangaDex yes; Hitomi no)
-skip the server, which leaves it mostly chapter lists and page lists.
+skip the server, and so do covers. That leaves it lists, details and page
+lists, of which the gate passes each on once per few minutes however many
+readers ask, and never faster than a few a second per source.
 
 History: `login/` and `backup/` added 2026-11-29; `logs/` started in the author's website backend (2026-11-29);
 `suwayomi/` moved here from the app repository's `tools/suwayomi-vps/`.

@@ -19,14 +19,30 @@ Let through:
                      so a reader can download the images itself and use the
                      /api/v1 page only when that fails (needs Suwayomi on
                      PostgreSQL and python3-psycopg2).
+  GET  /komahon/v1/covers?ids=1,2,3
+                     the same for covers: each manga's cover address on its
+                     site and the Referer, for up to 100 manga at once.
 Everything else gets 403 (GraphQL) or 404 (other paths), with a GraphQL-style
 error body the app shows as is.
 
 Also: a body size cap, a per-client request rate limit and a cap on
 concurrent requests to Suwayomi, so one client cannot starve the rest.
 
+All readers reach the manga sites from this server's one address, so the
+gate keeps the number of requests Suwayomi makes to them small:
+  - The answer to a fetch mutation (a source's popular list, a manga's
+    chapters, a chapter's pages; see FETCH_TTL) is kept in memory for a few
+    minutes and given to every reader who asks the same thing. Readers who
+    ask at the same moment wait for the one request that is on its way.
+  - Per source, fetches and the images Suwayomi downloads for readers pass
+    at a limited rate (SOURCE_RATES). A request over the limit waits its
+    turn for up to SOURCE_WAIT seconds, then gets 503.
+  - The daily counts say, per source, how many requests still went to the
+    site through the server and how many were answered from memory.
+
 Settings come from the environment (see suwayomi-public-gate.service):
-SUWAYOMI_CONF (server.conf, for the login), UPSTREAM, LISTEN_PORT.
+SUWAYOMI_CONF (server.conf, for the login), UPSTREAM, LISTEN_PORT,
+FETCH_CACHE_MB (memory for kept answers, default 24; 0 keeps none).
 Needs python3-graphql-core (Debian package)."""
 import base64, collections, hashlib, http.server, json, os, re, secrets, socketserver, sys, threading, time, urllib.error, urllib.parse, urllib.request
 
@@ -68,6 +84,28 @@ IMAGE_PATH = re.compile(
     r"|extension/icon/[A-Za-z0-9._-]+|source/-?\d+/icon)(\?[A-Za-z0-9=&._%-]*)?$")
 
 PAGES_PATH = re.compile(r"^/komahon/v1/chapter/(\d+)/pages$")
+COVERS_PATH = re.compile(r"^/komahon/v1/covers\?ids=(\d{1,10}(?:,\d{1,10}){0,99})$")
+MANGA_IMAGE = re.compile(r"^/api/v1/manga/(\d+)/(thumbnail|chapter)\b")
+
+# Mutations that make Suwayomi ask the manga site -> seconds their answer is
+# reused for everybody who sends the same request. Page lists are kept
+# shortest: some sites (MangaDex) hand out image addresses that stop working
+# after about 15 minutes.
+FETCH_TTL = {"fetchSourceManga": 1800, "fetchManga": 900, "fetchChapters": 900,
+             "fetchMangaAndChapters": 900, "fetchChapterPages": 300, "fetchExtensions": 600}
+LATEST_TTL = 600            # fetchSourceManga with type LATEST
+FETCH_CACHE_BYTES = int(float(os.environ.get("FETCH_CACHE_MB", "24")) * 1024 * 1024)
+FETCH_CACHE_ENTRY = 2 * 1024 * 1024     # longer answers are not kept
+# Changing something drops kept answers that could show the old state.
+FORGETS = {"updateExtension": ("fetchExtensions",), "updateManga": None, "updateChapters": None}  # None: all
+
+# Requests per second and burst that may reach one source's site through
+# Suwayomi, for all readers together: fetch mutations, and images (pages and
+# covers) the server downloads for readers who could not get them from the
+# site themselves. One reader never comes near these; many readers on one
+# source are slowed down instead of getting the server's address blocked.
+SOURCE_RATES = {"fetch": (2.0, 20.0), "image": (5.0, 60.0)}
+SOURCE_WAIT = 20            # seconds a request may wait for its turn
 
 # Requests per second and burst, per client address. Generous: a new user
 # installs many extensions and browses a lot at first.
@@ -96,11 +134,18 @@ def value_of(node, variables):
     return getattr(node, "value", None)
 
 
+# Per source id: fetch mutations passed on to Suwayomi, fetch mutations
+# answered from memory, page images and covers served by the server, and
+# requests refused after waiting too long for the source's limit.
+SITE_COUNTS = ("site_fetch", "site_cached", "site_image", "site_cover", "site_busy")
+
+
 class Stats:
     """Anonymous counts per day, written to STATS_DIR/YYYY-MM-DD.json:
     how many different clients, which operations, which sources were
     browsed, which extensions installed, which chapters opened (ids, to be
-    turned into per-source totals by komahon-stats), and image traffic.
+    turned into per-source totals by komahon-stats), image traffic, and per
+    source what still reached its site through the server (SITE_COUNTS).
     A client is counted by a hash of its address with a random salt that
     lives only in memory and changes every day, so neither addresses nor a
     way to follow anyone across days is ever stored."""
@@ -122,7 +167,7 @@ class Stats:
         self.day, self.salt = day, secrets.token_bytes(16)
         self.clients = set()
         self.clients_before = old.get("clients", 0)  # from before a restart today
-        self.c = {k: collections.Counter(old.get(k, {})) for k in ("ops", "sources", "installs", "chapters")}
+        self.c = {k: collections.Counter(old.get(k, {})) for k in ("ops", "sources", "installs", "chapters") + SITE_COUNTS}
         self.images, self.image_bytes = old.get("images", 0), old.get("image_bytes", 0)
 
     def hit(self, client, ops=(), sources=(), installs=(), chapters=(), image_bytes=None):
@@ -141,6 +186,18 @@ class Stats:
             if image_bytes is not None:
                 self.images += 1
                 self.image_bytes += image_bytes
+            self.dirty_since = self.dirty_since or time.time()
+
+    def site(self, kind, source):
+        """Count one of SITE_COUNTS ("fetch", "cached", ...) for a source."""
+        if not self.folder:
+            return
+        with self.lock:
+            today = time.strftime("%Y-%m-%d")
+            if today != self.day:
+                self.flush_locked()
+                self.reset(today)
+            self.c["site_" + kind][str(source if source is not None else "?")[:24]] += 1
             self.dirty_since = self.dirty_since or time.time()
 
     def flush_locked(self):
@@ -287,16 +344,19 @@ class Pages:
         return conn
 
     def rows(self, chapter):
+        return self.query("SELECT p.index, p.url, p.image_url, m.source FROM suwayomi.page p"
+                          " JOIN suwayomi.chapter c ON c.id = p.chapter"
+                          " JOIN suwayomi.manga m ON m.id = c.manga"
+                          " WHERE p.chapter = %s ORDER BY p.index", (chapter,))
+
+    def query(self, sql, params):
         with self.lock:
             for attempt in (0, 1):
                 try:
                     if self.conn is None:
                         self.conn = self.connect()
                     with self.conn.cursor() as cur:
-                        cur.execute("SELECT p.index, p.url, p.image_url, m.source FROM suwayomi.page p"
-                                    " JOIN suwayomi.chapter c ON c.id = p.chapter"
-                                    " JOIN suwayomi.manga m ON m.id = c.manga"
-                                    " WHERE p.chapter = %s ORDER BY p.index", (chapter,))
+                        cur.execute(sql, params)
                         return cur.fetchall()
                 except Exception:
                     try:
@@ -384,6 +444,192 @@ def home_cache_key(path):
         return None
     return PAGES.cache_key(*(int(g) for g in m.groups()))
 SLOTS = threading.BoundedSemaphore(MAX_UPSTREAM)
+
+
+class Sources:
+    """Which source a manga or a chapter belongs to, from the database and
+    remembered (it never changes). None when it cannot be told: the request
+    then passes without a per-source limit and is counted under "?"."""
+
+    SQL = {"manga": "SELECT source FROM suwayomi.manga WHERE id = %s",
+           "chapter": "SELECT m.source FROM suwayomi.chapter c JOIN suwayomi.manga m ON m.id = c.manga WHERE c.id = %s"}
+
+    def __init__(self):
+        self.known = {}
+        self.down_until = 0
+
+    def lookup(self, kind, ident):
+        rows = PAGES.query(self.SQL[kind], (ident,))
+        return rows[0][0] if rows else None
+
+    def remember(self, kind, ident, source):
+        if len(self.known) > 50000:
+            self.known.clear()
+        self.known[(kind, ident)] = str(source)
+
+    def of(self, kind, ident):
+        if isinstance(ident, str) and ident.isdigit():  # a number written into the query
+            ident = int(ident)
+        if isinstance(ident, bool) or not isinstance(ident, int):
+            return None
+        source = self.known.get((kind, ident))
+        if source is None and time.monotonic() >= self.down_until:
+            try:
+                source = self.lookup(kind, ident)
+            except Exception:
+                self.down_until = time.monotonic() + 60  # no database: ask again in a minute
+                return None
+            if source is not None:
+                self.remember(kind, ident, source)
+                source = str(source)
+        return source
+
+
+class SourceLimit:
+    """A token bucket per (source, kind). A request over the rate books the
+    next free turn and sleeps until then, so requests queue in order."""
+
+    def __init__(self):
+        self.lock, self.buckets = threading.Lock(), {}
+
+    def wait(self, source, kind):
+        """True once the request may go; False when its turn is further
+        away than SOURCE_WAIT (nothing is booked then)."""
+        rate, burst = SOURCE_RATES[kind]
+        now = time.monotonic()
+        with self.lock:
+            if len(self.buckets) > 5000:
+                self.buckets.clear()
+            tokens, last = self.buckets.get((source, kind), (burst, now))
+            tokens = min(burst, tokens + (now - last) * rate) - 1
+            delay = -tokens / rate if tokens < 0 else 0
+            if delay > SOURCE_WAIT:
+                return False
+            self.buckets[(source, kind)] = (tokens, now)
+        if delay > 0:
+            time.sleep(delay)
+        return True
+
+
+class FetchCache:
+    """Answers to fetch mutations, kept for their time and at most
+    FETCH_CACHE_BYTES together (the least recently used go first). Also
+    tells whether the same request is on its way to Suwayomi already."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.kept, self.size, self.flying = collections.OrderedDict(), 0, {}
+
+    def get(self, key):
+        with self.lock:
+            entry = self.kept.get(key)
+            if entry is None:
+                return None
+            if entry[0] < time.monotonic():
+                self.size -= len(self.kept.pop(key)[2])
+                return None
+            self.kept.move_to_end(key)
+            return entry[1], entry[2]
+
+    def put(self, key, ttl, ctype, data):
+        if len(data) > min(FETCH_CACHE_ENTRY, FETCH_CACHE_BYTES):
+            return
+        with self.lock:
+            if key in self.kept:
+                self.size -= len(self.kept.pop(key)[2])
+            self.kept[key] = (time.monotonic() + ttl, ctype, data)
+            self.size += len(data)
+            while self.size > FETCH_CACHE_BYTES:
+                self.size -= len(self.kept.popitem(last=False)[1][2])
+
+    def forget(self, names=None):
+        """Drop the answers of these mutations (None: all)."""
+        with self.lock:
+            for key in [k for k in self.kept if names is None or k[0] in names]:
+                self.size -= len(self.kept.pop(key)[2])
+
+    def begin(self, key):
+        """None when the caller is the one to fetch (it must call end());
+        otherwise an Event that is set when the request on its way is done."""
+        with self.lock:
+            event = self.flying.get(key)
+            if event is None:
+                self.flying[key] = threading.Event()
+            return event
+
+    def end(self, key):
+        with self.lock:
+            event = self.flying.pop(key, None)
+        if event:
+            event.set()
+
+
+SOURCES, LIMIT, CACHE = Sources(), SourceLimit(), FetchCache()
+
+
+def site_ops(payload):
+    """The fetch mutations of a checked request as [(name, input)], and
+    whether the request is nothing but one of them (then its answer can be
+    kept and shared)."""
+    found, fields = [], 0
+    items = payload if isinstance(payload, list) else [payload]
+    for item in items:
+        try:
+            doc = parse(item.get("query"))
+        except Exception:
+            continue
+        variables = item.get("variables") if isinstance(item.get("variables"), dict) else {}
+        for op in doc.definitions:
+            if not isinstance(op, ast.OperationDefinition):
+                continue
+            for sel in op.selection_set.selections:
+                fields += 1
+                if isinstance(sel, ast.Field) and sel.name.value in FETCH_TTL:
+                    args = {a.name.value: value_of(a.value, variables) for a in (sel.arguments or [])}
+                    found.append((sel.name.value, args.get("input") if isinstance(args.get("input"), dict) else {}))
+    return found, len(found) == 1 and fields == 1 and isinstance(payload, dict)
+
+
+def op_source(name, inp):
+    """Source id (a string) a fetch mutation goes to, or None."""
+    if name == "fetchSourceManga":
+        return str(inp["source"])[:24] if inp.get("source") is not None else None
+    if name in ("fetchManga", "fetchMangaAndChapters"):
+        return SOURCES.of("manga", inp.get("id"))
+    if name == "fetchChapters":
+        return SOURCES.of("manga", inp.get("mangaId"))
+    if name == "fetchChapterPages":
+        return SOURCES.of("chapter", inp.get("chapterId"))
+    return None
+
+
+def fetch_ttl(name, inp):
+    if FETCH_CACHE_BYTES <= 0:
+        return 0
+    if name == "fetchSourceManga" and inp.get("type") == "LATEST":
+        return LATEST_TTL
+    return FETCH_TTL[name]
+
+
+def worth_keeping(status, data):
+    """Only complete answers are shared: no errors, and no empty list where
+    the site may just have failed to answer (an empty popular list would
+    otherwise stay empty for everybody)."""
+    if status != 200:
+        return False
+    try:
+        body = json.loads(data)
+    except ValueError:
+        return False
+    if not isinstance(body, dict) or body.get("errors") or not isinstance(body.get("data"), dict) or not body["data"]:
+        return False
+    for value in body["data"].values():
+        if not isinstance(value, dict):
+            return False
+        for key in ("mangas", "chapters", "pages", "extensions"):
+            if key in value and not value[key]:
+                return False
+    return True
 BUCKETS, BUCKETS_LOCK = {}, threading.Lock()
 
 
@@ -457,6 +703,101 @@ class Handler(http.server.BaseHTTPRequestHandler):
         finally:
             SLOTS.release()
 
+    def upstream(self, body):
+        """POST a GraphQL request to Suwayomi: (status, content type, body)."""
+        if not SLOTS.acquire(timeout=UPSTREAM_WAIT):
+            raise Refused("The server is busy. Try again in a minute.")
+        try:
+            req = urllib.request.Request(UPSTREAM + "/api/graphql", data=body, method="POST")
+            if AUTH:
+                req.add_header("Authorization", AUTH)
+            req.add_header("Content-Type", "application/json")
+            req.add_header("Accept-Encoding", "identity")
+            try:
+                resp = urllib.request.urlopen(req, timeout=TIMEOUT)
+            except urllib.error.HTTPError as e:
+                resp = e
+            data = resp.read()
+            return (resp.status if hasattr(resp, "status") else resp.code,
+                    resp.headers.get("Content-Type") or "application/json", data)
+        finally:
+            SLOTS.release()
+
+    def fetch(self, name, inp, item, body):
+        """One fetch mutation: from memory when somebody asked the same
+        lately, else from Suwayomi at the source's rate."""
+        source = op_source(name, inp)
+        label = source or ("extensions" if name == "fetchExtensions" else "?")
+        ttl = fetch_ttl(name, inp)
+        key = (name, hashlib.sha256(json.dumps([item.get("query"), item.get("variables")], sort_keys=True).encode()).digest())
+        kept, mine = (CACHE.get(key), False) if ttl else (None, False)
+        if ttl and kept is None:
+            flying = CACHE.begin(key)
+            mine = flying is None
+            if not mine:  # the same request is on its way: wait for its answer
+                flying.wait(TIMEOUT)
+                kept = CACHE.get(key)
+        if kept is not None:
+            STATS.site("cached", label)
+            return self.reply(200, kept[1], kept[0])
+        try:
+            if source and not LIMIT.wait(source, "fetch"):
+                STATS.site("busy", label)
+                return self.refuse(503, "This source is busy. Try again in a minute.")
+            try:
+                status, ctype, data = self.upstream(body)
+            except Refused as r:
+                return self.refuse(503, str(r))
+            except Exception as e:
+                return self.refuse(502, "The manga server did not answer (%s)." % type(e).__name__)
+            STATS.site("fetch", label)
+            if ttl and worth_keeping(status, data):
+                CACHE.put(key, ttl, ctype, data)
+        finally:
+            if mine:
+                CACHE.end(key)
+        self.reply(status, data, ctype)
+
+    def site_image(self):
+        """Before the server fetches a page or a cover for a reader: wait
+        for the source's turn and count it. False when refused."""
+        m = MANGA_IMAGE.match(self.path)
+        if not m:
+            return True
+        source = SOURCES.of("manga", int(m.group(1)))
+        if source and not LIMIT.wait(source, "image"):
+            STATS.site("busy", source)
+            self.refuse(503, "This source is busy. Try again in a minute.")
+            return False
+        STATS.site("cover" if m.group(2) == "thumbnail" else "image", source)
+        return True
+
+    def covers(self, ids):
+        if not allow(self.client(), "graphql"):
+            return self.refuse(429, "Too many requests. Slow down a little.")
+        try:
+            rows = PAGES.query("SELECT id, thumbnail_url, source FROM suwayomi.manga WHERE id = ANY(%s)", (ids,))
+        except Exception as e:
+            return self.refuse(503, "Cover addresses are not available here (%s)." % type(e).__name__)
+        out = {}
+        for manga, thumbnail, source in rows:
+            SOURCES.remember("manga", manga, source)
+            url = direct_url("", thumbnail)
+            if url:
+                try:
+                    referer = PAGES.referer(source)
+                except Exception:
+                    referer = ""
+                out[str(manga)] = {"url": url, "referer": referer}
+        body = json.dumps({"covers": out})
+        STATS.hit(self.client(), ["covers"])
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body.encode())
+
     def pages(self, chapter):
         if not allow(self.client(), "graphql"):
             return self.refuse(429, "Too many requests. Slow down a little.")
@@ -479,6 +820,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         m = PAGES_PATH.match(self.path)
         if m:
             return self.pages(int(m.group(1)))
+        m = COVERS_PATH.match(self.path)
+        if m:
+            return self.covers(sorted({int(i) for i in m.group(1).split(",")}))
         if not IMAGE_PATH.match(self.path):
             return self.refuse(404, "Not found.")
         if not allow(self.client(), "image"):
@@ -488,6 +832,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if data is not None:
             self.reply(200, data, HOME_CACHE.content_type(data))
             return STATS.hit(self.client(), image_bytes=len(data))
+        if not self.site_image():  # only what the home cache does not have goes to the site
+            return
         sent = self.forward("GET", self.path, cache_key=key)
         STATS.hit(self.client(), image_bytes=sent or 0)
 
@@ -517,11 +863,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 check(item.get("query"), item.get("variables"))
         except Refused as r:
             return self.refuse(403, str(r))
-        self.forward("POST", "/api/graphql", body, "application/json")
         ops, sources, installs, chapters = [], [], [], []
         for item in (payload if isinstance(payload, list) else [payload]):
             o, s, i, c = what(item.get("query"), item.get("variables"))
             ops += o; sources += s; installs += i; chapters += c
+        fetches, alone = site_ops(payload)
+        if alone:
+            self.fetch(fetches[0][0], fetches[0][1], payload, body)
+        else:
+            for name, inp in fetches:  # several in one request: no sharing, but the same limits
+                source = op_source(name, inp)
+                if source and not LIMIT.wait(source, "fetch"):
+                    STATS.site("busy", source)
+                    return self.refuse(503, "This source is busy. Try again in a minute.")
+                STATS.site("fetch", source or ("extensions" if name == "fetchExtensions" else "?"))
+            self.forward("POST", "/api/graphql", body, "application/json")
+            for name in ops:
+                if name in FORGETS:
+                    CACHE.forget(FORGETS[name])
         STATS.hit(self.client(), ops, sources, installs, chapters)
 
     def do_PUT(self):

@@ -1,7 +1,7 @@
 """Checks for suwayomi-public-gate: which GraphQL requests pass, and that the
 HTTP side forwards allowed ones with the server login and refuses the rest.
 Run: uv run --with graphql-core==2.3.2 python3 suwayomi/test_public_gate.py"""
-import http.server, importlib.machinery, importlib.util, json, os, sys, tempfile, threading, urllib.error, urllib.request
+import http.server, importlib.machinery, importlib.util, json, os, sys, tempfile, threading, time, urllib.error, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 conf = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False)
@@ -76,16 +76,21 @@ ok(not passes("mutation{updateManga(input:{id:1,patch:{inLibrary:true,title:\"x\
 
 # HTTP side: an upstream that records what reaches it.
 seen = []
+answers = {}  # text in the request body -> (answer, seconds it takes)
 class Up(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
-    def answer(self):
+    def answer(self, sent=b""):
         seen.append((self.command, self.path, self.headers.get("Authorization")))
         body = b'{"data":{}}'
+        for text, (reply, delay) in answers.items():
+            if text.encode() in sent:
+                time.sleep(delay)
+                body = json.dumps(reply).encode()
         self.send_response(200); self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
     def do_GET(self): self.answer()
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length") or 0)); self.answer()
+        self.answer(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
 up = http.server.HTTPServer(("127.0.0.1", 47567), Up)
 threading.Thread(target=up.serve_forever, daemon=True).start()
 srv = gate.Server(("127.0.0.1", 47569), gate.Handler)
@@ -156,5 +161,115 @@ ok(code == 200 and d["referer"] == "https://site.example.org/" and d["pages"] ==
 code, body = call("GET", "/komahon/v1/chapter/6/pages")
 ok(code == 200 and json.loads(body)["pages"] == [], "chapter without fetched pages")
 ok(call("GET", "/komahon/v1/chapter/x/pages")[0] == 404, "bad chapter id")
+
+# Fewer requests to the manga sites: answers to fetch mutations are shared.
+def gql(query, variables=None):
+    return call("POST", "/api/graphql", json.dumps({"query": query, "variables": variables or {}}).encode())
+def site(kind):
+    with gate.STATS.lock:
+        return dict(gate.STATS.c["site_" + kind])
+gate.SOURCES.down_until = 0
+gate.SOURCES.lookup = lambda kind, ident: {("manga", 12): 77, ("manga", 13): 78, ("chapter", 42): 77}.get((kind, ident))
+CHAPTERS = "mutation($id:Int!){fetchChapters(input:{mangaId:$id}){chapters{id name}}}"
+answers["fetchChapters"] = ({"data": {"fetchChapters": {"chapters": [{"id": 1, "name": "One"}]}}}, 0)
+before, kept_before, passed_before = len(seen), site("cached").get("77", 0), site("fetch").get("77", 0)
+first = gql(CHAPTERS, {"id": 12})
+second = gql(CHAPTERS, {"id": 12})
+ok(first[0] == 200 and first == second and json.loads(second[1])["data"]["fetchChapters"]["chapters"][0]["name"] == "One"
+   and len(seen) == before + 1, "the same fetch twice reaches Suwayomi once, same answer")
+ok(site("cached").get("77", 0) == kept_before + 1 and site("fetch").get("77", 0) == passed_before + 1,
+   "passed and remembered fetches counted for the manga's source")
+gql(CHAPTERS, {"id": 13})
+ok(len(seen) == before + 2 and site("fetch").get("78") == 1, "another manga is another request")
+gql("mutation{updateChapters(input:{ids:[1],patch:{isRead:true}}){chapters{id}}}")
+gql(CHAPTERS, {"id": 12})
+ok(len(seen) == before + 4, "a change forgets the remembered answers")
+gate.FETCH_TTL["fetchChapters"] = 0.05
+gate.CACHE.forget()
+gql(CHAPTERS, {"id": 12}); time.sleep(0.1); gql(CHAPTERS, {"id": 12})
+ok(len(seen) == before + 6, "an answer is kept only for its time")
+gate.FETCH_TTL["fetchChapters"] = 900
+
+BROWSE = "mutation($s:LongString!,$t:FetchSourceMangaType!,$p:Int!){fetchSourceManga(input:{source:$s,type:$t,page:$p}){hasNextPage mangas{id}}}"
+answers["fetchSourceManga"] = ({"data": {"fetchSourceManga": {"hasNextPage": False, "mangas": []}}}, 0)
+before = len(seen)
+gql(BROWSE, {"s": "91", "t": "POPULAR", "p": 1}); gql(BROWSE, {"s": "91", "t": "POPULAR", "p": 1})
+ok(len(seen) == before + 2, "an empty list is not remembered")
+answers["fetchSourceManga"] = ({"errors": [{"message": "HTTP error 403"}], "data": None}, 0)
+gql(BROWSE, {"s": "91", "t": "POPULAR", "p": 1}); gql(BROWSE, {"s": "91", "t": "POPULAR", "p": 1})
+ok(len(seen) == before + 4, "an error is not remembered")
+answers["fetchSourceManga"] = ({"data": {"fetchSourceManga": {"hasNextPage": True, "mangas": [{"id": 5}]}}}, 0)
+for page in (1, 1, 2, 2):
+    gql(BROWSE, {"s": "91", "t": "POPULAR", "p": page})
+ok(len(seen) == before + 6, "popular lists are remembered per page")
+ok(gate.fetch_ttl("fetchSourceManga", {"type": "LATEST"}) == gate.LATEST_TTL < gate.fetch_ttl("fetchSourceManga", {"type": "POPULAR"})
+   and gate.fetch_ttl("fetchChapterPages", {}) <= 300, "latest lists and page lists are kept shorter")
+before = len(seen)
+two = "mutation{a:fetchChapters(input:{mangaId:12}){chapters{id}} b:fetchManga(input:{id:12}){manga{id}}}"
+gql(two); gql(two)
+ok(len(seen) == before + 2, "several fetches in one request are passed on as they are")
+wk = gate.worth_keeping
+ok(wk(200, b'{"data":{"fetchManga":{"manga":{"id":1}}}}') and not wk(500, b'{"data":{"fetchManga":{"manga":{"id":1}}}}')
+   and not wk(200, b'{"data":{"fetchManga":null}}') and not wk(200, b"<html>") and not wk(200, b'{"data":{}}'), "what is worth keeping")
+
+# Readers asking at the same moment share one request.
+PAGES = "mutation($id:Int!){fetchChapterPages(input:{chapterId:$id}){pages chapter{id pageCount}}}"
+answers["fetchChapterPages"] = ({"data": {"fetchChapterPages": {"pages": ["/api/v1/manga/12/chapter/1/page/0"], "chapter": {"id": 42, "pageCount": 1}}}}, 0.3)
+before, got = len(seen), []
+threads = [threading.Thread(target=lambda: got.append(gql(PAGES, {"id": 42}))) for _ in range(5)]
+for t in threads: t.start()
+for t in threads: t.join()
+ok(len(seen) == before + 1 and len(got) == 5 and all(g == got[0] and g[0] == 200 for g in got), "five readers at once, one request")
+def opened():
+    with gate.STATS.lock:
+        return gate.STATS.c["chapters"]["42"]
+deadline = time.monotonic() + 2  # counted after the answer went out
+while opened() < 6 and time.monotonic() < deadline:
+    time.sleep(0.02)
+ok(opened() >= 6, "a chapter opened from memory still counts as opened")
+
+# Per-source limit: requests queue, and are refused only when the queue is long.
+gate.SOURCE_RATES["fetch"] = (20.0, 1.0)
+start = time.monotonic()
+ok(all(gate.LIMIT.wait("s1", "fetch") for _ in range(3)) and time.monotonic() - start >= 0.09, "over the rate: wait for a turn")
+ok(gate.LIMIT.wait("s2", "fetch") and time.monotonic() - start < 0.5, "other sources do not wait")
+gate.SOURCE_WAIT = 0.01
+gate.LIMIT.wait("77", "fetch")
+before = len(seen)
+code, body = gql("mutation{fetchManga(input:{id:12}){manga{id}}}")
+ok(code == 503 and len(seen) == before and "busy" in json.loads(body)["errors"][0]["message"] and site("busy").get("77") == 1,
+   "a long queue for one source: refused, not passed on")
+ok(gql(PAGES, {"id": 42})[0] == 200 and len(seen) == before, "a remembered answer needs no turn")
+gate.SOURCE_RATES["fetch"], gate.SOURCE_WAIT = (2.0, 20.0), 20
+gate.LIMIT.buckets.clear()
+
+# Images the server fetches for readers: counted per source, at the source's rate.
+gate.RATES["image"] = (30.0, 400.0)
+call("GET", "/api/v1/manga/12/chapter/3/page/0"); call("GET", "/api/v1/manga/12/thumbnail")
+ok(site("image").get("77") == 1 and site("cover").get("77") == 1, "server-side page and cover counted for the source")
+unknown = site("image").get("?", 0)
+call("GET", "/api/v1/manga/999/chapter/3/page/0")
+ok(site("image").get("?") == unknown + 1, "unknown manga: counted, not limited")
+gate.SOURCE_RATES["image"], gate.SOURCE_WAIT = (0.001, 1.0), 0.01
+gate.LIMIT.buckets.clear()
+codes = [call("GET", "/api/v1/manga/12/chapter/3/page/%d" % i)[0] for i in range(2)]
+ok(codes == [200, 503] and call("GET", "/api/v1/manga/13/thumbnail")[0] == 200, "image limit is per source")
+gate.SOURCE_RATES["image"], gate.SOURCE_WAIT = (5.0, 60.0), 20
+
+# Cover addresses.
+gate.PAGES.query = lambda sql, params: [(1, "https://cdn.example.org/c.jpg", 77), (2, "https://127.0.0.1/?is_thumbnail=true#ab", 77),
+                                        (3, None, 77)] if params == ([1, 2, 3, 4],) else []
+code, body = call("GET", "/komahon/v1/covers?ids=3,1,2,4,1")
+ok(code == 200 and json.loads(body) == {"covers": {"1": {"url": "https://cdn.example.org/c.jpg", "referer": "https://site.example.org/"}}},
+   "covers endpoint: only addresses a reader can fetch")
+ok(gate.SOURCES.of("manga", 1) == "77", "the covers answer also tells the manga's source")
+for bad in ("/komahon/v1/covers", "/komahon/v1/covers?ids=", "/komahon/v1/covers?ids=1,x", "/komahon/v1/covers?ids=1&x=2",
+            "/komahon/v1/covers?ids=" + ",".join(str(i) for i in range(101))):
+    ok(call("GET", bad)[0] == 404, "bad covers request " + bad[:40])
+with gate.STATS.lock:
+    gate.STATS.flush_locked()
+d = json.load(open(os.path.join(STATS, files[0])))
+ok(d["site_fetch"].get("77", 0) >= 3 and d["site_cached"].get("77", 0) >= 5 and d["site_cover"].get("77") == 1 and d["site_cover"].get("78") == 1
+   and d["ops"].get("covers") == 1, "per-source counts are written")
 
 print("public gate checks passed: %d" % n)

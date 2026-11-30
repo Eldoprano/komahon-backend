@@ -1,7 +1,8 @@
 #!/usr/bin/python3 -I
 """How the shared server is used, from the gate's anonymous daily counts:
-readers per day, chapters opened, image traffic, and which sources and
-extensions are used. Usage: komahon-stats [days, default 7]
+readers per day, chapters opened, image traffic, which sources and
+extensions are used, and per source how many requests still went to its
+site from the server's address. Usage: komahon-stats [days, default 7]
 
 Environment: STATS_DIR (default /var/lib/komahon-gate), SUWAYOMI_CONF,
 UPSTREAM (to turn ids into names)."""
@@ -71,6 +72,26 @@ def main():
             print("  %6d  %s" % (n, name))
         if not counter:
             print("  (none)")
+    # What each site still saw from the server's address.
+    special = {"?": "(source not known)", "extensions": "(extension list)"}
+    site = {k: collections.Counter() for k in ("fetch", "cached", "image", "cover", "busy")}
+    for d in data:
+        for kind, counter in site.items():
+            for sid, n in d.get("site_" + kind, {}).items():
+                counter[special.get(sid) or src.get(sid, sid)] += n
+    reached = lambda name: site["fetch"][name] + site["image"][name] + site["cover"][name]
+    names = sorted(set().union(*site.values()), key=lambda name: (-reached(name), name))
+    print("\nRequests to each site through the server")
+    print("  %-26s %8s %8s %8s %8s %8s %8s" % ("source", "fetched", "memory", "chapters", "pages", "covers", "refused"))
+    for name in names[:25]:
+        print("  %-26s %8d %8d %8d %8d %8d %8d" % (name[:26], site["fetch"][name], site["cached"][name], read[name],
+                                                    site["image"][name], site["cover"][name], site["busy"][name]))
+    if not names:
+        print("  (none)")
+    else:
+        print("  fetched: lists, details and page lists asked from the site; memory: the same answered without")
+        print("  asking again; pages, covers: images the server got for readers who could not download them from")
+        print("  the site themselves (compare with chapters); refused: turned away, the source's limit was reached.")
     print("\nReaders are counted per day; the same person on two days counts twice.")
     return 0
 
