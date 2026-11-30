@@ -275,6 +275,8 @@ Reference deployment: a Debian VPS with 2 GB RAM. The app's docs
   (a hash with a salt that lives only in memory and changes daily; no
   address is stored), chapters opened, sources browsed, extensions
   installed, image traffic. `komahon-stats [days]` prints them by source.
+  With `STATS_TOKEN` set (in `/etc/komahon/gate.env`, mode 600) the same
+  report is a web page at `/komahon/stats?k=<token>` (`&days=30` for more).
   `GET /komahon/v1/chapter/<id>/pages` gives the address of each page image
   on the source's own site (after the app fetched the chapter's pages) and
   the Referer that site expects. The app downloads pages from there first
@@ -291,13 +293,15 @@ Reference deployment: a Debian VPS with 2 GB RAM. The app's docs
   All readers reach the manga sites from the server's one address, so the
   gate keeps what Suwayomi asks of them small:
   - The answer to a fetch mutation is kept in memory and given to everybody
-    who sends the same request: a source's popular or search page for 30
-    minutes, its latest page for 10, a manga's details and chapter list for
-    15, a chapter's page list for 5 (image addresses of some sites expire),
-    the extension list for 10. Readers asking at the same moment wait for
-    the one request on its way. Errors and empty lists are not kept;
-    changing read marks or the library forgets what is kept. At most
-    `FETCH_CACHE_MB` (24) of memory; `0` turns it off.
+    who sends the same request: a source's popular or search page for 6
+    hours, its latest page for 1, a manga's details for 24, its chapter
+    list for 1 (a new chapter shows up within an hour), a chapter's page
+    list for 1 (10 minutes for sites whose image addresses expire soon,
+    `SHORT_PAGES`, default MangaDex), the extension list for 1. Readers
+    asking at the same moment wait for the one request on its way. Errors
+    and empty lists are not kept; changing read marks or the library
+    forgets what is kept. At most `FETCH_CACHE_MB` (128) of memory, the
+    least recently used going first; `0` turns it off.
   - Per source, at most 2 fetches a second (20 at once) and 5 images a
     second (60 at once) go on to Suwayomi, for all readers together; images
     are the pages and covers readers could not download themselves. More
@@ -433,7 +437,7 @@ one server all reach the sites from one address, which some sites slow
 down or block. Page images the app can download from the site itself
 (about 80% in a first test: MangaFire, NHentai, MangaDex yes; Hitomi no)
 skip the server, and so do covers. That leaves it lists, details and page
-lists, of which the gate passes each on once per few minutes however many
+lists, of which the gate passes each on once an hour or less however many
 readers ask, and never faster than a few a second per source.
 
 History: `login/` and `backup/` added 2026-11-29; `logs/` started in the author's website backend (2026-11-29);

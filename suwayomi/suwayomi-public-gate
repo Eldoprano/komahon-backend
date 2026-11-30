@@ -31,8 +31,8 @@ concurrent requests to Suwayomi, so one client cannot starve the rest.
 All readers reach the manga sites from this server's one address, so the
 gate keeps the number of requests Suwayomi makes to them small:
   - The answer to a fetch mutation (a source's popular list, a manga's
-    chapters, a chapter's pages; see FETCH_TTL) is kept in memory for a few
-    minutes and given to every reader who asks the same thing. Readers who
+    chapters, a chapter's pages; see FETCH_TTL) is kept in memory for one to
+    24 hours and given to every reader who asks the same thing. Readers who
     ask at the same moment wait for the one request that is on its way.
   - Per source, fetches and the images Suwayomi downloads for readers pass
     at a limited rate (SOURCE_RATES). A request over the limit waits its
@@ -42,7 +42,9 @@ gate keeps the number of requests Suwayomi makes to them small:
 
 Settings come from the environment (see suwayomi-public-gate.service):
 SUWAYOMI_CONF (server.conf, for the login), UPSTREAM, LISTEN_PORT,
-FETCH_CACHE_MB (memory for kept answers, default 24; 0 keeps none).
+FETCH_CACHE_MB (memory for kept answers, default 128; 0 keeps none;
+the least recently used go first when it is full), SHORT_PAGES,
+STATS_TOKEN (opens the stats page /komahon/stats?k=<token>).
 Needs python3-graphql-core (Debian package)."""
 import base64, collections, hashlib, http.server, json, os, re, secrets, socketserver, sys, threading, time, urllib.error, urllib.parse, urllib.request
 
@@ -88,13 +90,18 @@ COVERS_PATH = re.compile(r"^/komahon/v1/covers\?ids=(\d{1,10}(?:,\d{1,10}){0,99}
 MANGA_IMAGE = re.compile(r"^/api/v1/manga/(\d+)/(thumbnail|chapter)\b")
 
 # Mutations that make Suwayomi ask the manga site -> seconds their answer is
-# reused for everybody who sends the same request. Page lists are kept
-# shortest: some sites (MangaDex) hand out image addresses that stop working
-# after about 15 minutes.
-FETCH_TTL = {"fetchSourceManga": 1800, "fetchManga": 900, "fetchChapters": 900,
-             "fetchMangaAndChapters": 900, "fetchChapterPages": 300, "fetchExtensions": 600}
-LATEST_TTL = 600            # fetchSourceManga with type LATEST
-FETCH_CACHE_BYTES = int(float(os.environ.get("FETCH_CACHE_MB", "24")) * 1024 * 1024)
+# reused for everybody who sends the same request. Chapter lists and latest
+# updates are kept an hour, so a new chapter shows up within an hour; page
+# lists an hour too, as some sites sign their image addresses for a while.
+FETCH_TTL = {"fetchSourceManga": 6 * 3600, "fetchManga": 24 * 3600, "fetchChapters": 3600,
+             "fetchMangaAndChapters": 3600, "fetchChapterPages": 3600, "fetchExtensions": 3600}
+LATEST_TTL = 3600           # fetchSourceManga with type LATEST
+# Sources whose image addresses stop working after about 15 minutes
+# (matched against the source's site address): their page lists are kept
+# only SHORT_PAGES_TTL.
+SHORT_PAGES = re.compile(os.environ.get("SHORT_PAGES", r"mangadex"), re.I)
+SHORT_PAGES_TTL = 600
+FETCH_CACHE_BYTES = int(float(os.environ.get("FETCH_CACHE_MB", "128")) * 1024 * 1024)
 FETCH_CACHE_ENTRY = 2 * 1024 * 1024     # longer answers are not kept
 # Changing something drops kept answers that could show the old state.
 FORGETS = {"updateExtension": ("fetchExtensions",), "updateManga": None, "updateChapters": None}  # None: all
@@ -113,6 +120,11 @@ RATES = {"graphql": (10.0, 150.0), "image": (30.0, 400.0)}
 
 # Anonymous daily counts (see Stats). STATS_DIR empty: off.
 STATS_DIR = os.environ.get("STATS_DIR", "")
+# The stats page: /komahon/stats?k=<STATS_TOKEN>[&days=N] shows what
+# komahon-stats prints. No token set: no page.
+STATS_TOKEN = os.environ.get("STATS_TOKEN", "")
+STATS_PATH = re.compile(r"^/komahon/stats\?k=([A-Za-z0-9_-]{1,128})(?:&days=(\d{1,3}))?$")
+STATS_TOOL = os.environ.get("STATS_TOOL", "/usr/local/bin/komahon-stats")
 
 
 class Refused(Exception):
@@ -603,11 +615,18 @@ def op_source(name, inp):
     return None
 
 
-def fetch_ttl(name, inp):
+def fetch_ttl(name, inp, source=None):
     if FETCH_CACHE_BYTES <= 0:
         return 0
     if name == "fetchSourceManga" and inp.get("type") == "LATEST":
         return LATEST_TTL
+    if name == "fetchChapterPages":
+        try:
+            site = PAGES.referer(source) if source else ""
+        except Exception:
+            site = ""
+        if not site or SHORT_PAGES.search(site):
+            return SHORT_PAGES_TTL
     return FETCH_TTL[name]
 
 
@@ -728,7 +747,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         lately, else from Suwayomi at the source's rate."""
         source = op_source(name, inp)
         label = source or ("extensions" if name == "fetchExtensions" else "?")
-        ttl = fetch_ttl(name, inp)
+        ttl = fetch_ttl(name, inp, source)
         key = (name, hashlib.sha256(json.dumps([item.get("query"), item.get("variables")], sort_keys=True).encode()).digest())
         kept, mine = (CACHE.get(key), False) if ttl else (None, False)
         if ttl and kept is None:
@@ -816,7 +835,38 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body.encode())
         STATS.hit(self.client(), ["pages"])
 
+    def stats_page(self, token, days):
+        import hmac, html, subprocess
+        if not STATS_TOKEN or not hmac.compare_digest(token.encode(), STATS_TOKEN.encode()):
+            return self.refuse(404, "Not found.")
+        if not allow(self.client(), "graphql"):
+            return self.refuse(429, "Too many requests. Slow down a little.")
+        if STATS.folder:
+            with STATS.lock:
+                STATS.flush_locked()
+        env = dict(os.environ, STATS_DIR=STATS_DIR, SUWAYOMI_CONF=CONF, UPSTREAM=UPSTREAM)
+        try:
+            out = subprocess.run([STATS_TOOL, str(min(int(days or 7), 365))], env=env, capture_output=True,
+                                 text=True, timeout=90).stdout
+        except Exception as e:
+            out = "komahon-stats failed: %s" % type(e).__name__
+        body = ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+                "<meta name=robots content=noindex><title>KomaHon server use</title>"
+                "<style>body{font:14px/1.4 ui-monospace,monospace;margin:1em;white-space:pre-wrap}</style>"
+                "<p>Days: <a href='?k=%s&days=1'>1</a> <a href='?k=%s&days=7'>7</a> <a href='?k=%s&days=30'>30</a></p>%s"
+                % (token, token, token, html.escape(out)))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Length", str(len(body.encode())))
+        self.end_headers()
+        self.wfile.write(body.encode())
+
     def do_GET(self):
+        m = STATS_PATH.match(self.path)
+        if m:
+            return self.stats_page(m.group(1), m.group(2))
         m = PAGES_PATH.match(self.path)
         if m:
             return self.pages(int(m.group(1)))

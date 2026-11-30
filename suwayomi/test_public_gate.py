@@ -188,7 +188,7 @@ gate.FETCH_TTL["fetchChapters"] = 0.05
 gate.CACHE.forget()
 gql(CHAPTERS, {"id": 12}); time.sleep(0.1); gql(CHAPTERS, {"id": 12})
 ok(len(seen) == before + 6, "an answer is kept only for its time")
-gate.FETCH_TTL["fetchChapters"] = 900
+gate.FETCH_TTL["fetchChapters"] = 3600
 
 BROWSE = "mutation($s:LongString!,$t:FetchSourceMangaType!,$p:Int!){fetchSourceManga(input:{source:$s,type:$t,page:$p}){hasNextPage mangas{id}}}"
 answers["fetchSourceManga"] = ({"data": {"fetchSourceManga": {"hasNextPage": False, "mangas": []}}}, 0)
@@ -203,7 +203,12 @@ for page in (1, 1, 2, 2):
     gql(BROWSE, {"s": "91", "t": "POPULAR", "p": page})
 ok(len(seen) == before + 6, "popular lists are remembered per page")
 ok(gate.fetch_ttl("fetchSourceManga", {"type": "LATEST"}) == gate.LATEST_TTL < gate.fetch_ttl("fetchSourceManga", {"type": "POPULAR"})
-   and gate.fetch_ttl("fetchChapterPages", {}) <= 300, "latest lists and page lists are kept shorter")
+   and gate.fetch_ttl("fetchChapterPages", {}) <= 600, "latest lists, and page lists of an unknown source, are kept shorter")
+gate.PAGES.referers["501"] = "https://mangadex.org/"
+gate.PAGES.referers["502"] = "https://mangafire.to/"
+ok(gate.fetch_ttl("fetchChapterPages", {}, "501") == gate.SHORT_PAGES_TTL
+   and gate.fetch_ttl("fetchChapterPages", {}, "502") == gate.FETCH_TTL["fetchChapterPages"] > gate.SHORT_PAGES_TTL,
+   "page lists with expiring addresses (MangaDex) are kept 10 minutes, others an hour")
 before = len(seen)
 two = "mutation{a:fetchChapters(input:{mangaId:12}){chapters{id}} b:fetchManga(input:{id:12}){manga{id}}}"
 gql(two); gql(two)
@@ -271,5 +276,17 @@ with gate.STATS.lock:
 d = json.load(open(os.path.join(STATS, files[0])))
 ok(d["site_fetch"].get("77", 0) >= 3 and d["site_cached"].get("77", 0) >= 5 and d["site_cover"].get("77") == 1 and d["site_cover"].get("78") == 1
    and d["ops"].get("covers") == 1, "per-source counts are written")
+
+# Stats page.
+tool = os.path.join(STATS, "fake-stats")
+with open(tool, "w") as f:
+    f.write("#!/bin/sh\necho \"days=$1 <b>\"\n")
+os.chmod(tool, 0o755)
+gate.STATS_TOOL, gate.STATS_TOKEN = tool, "tok_123"
+code, body = call("GET", "/komahon/stats?k=tok_123&days=3")
+ok(code == 200 and b"days=3 &lt;b&gt;" in body, "stats page with the token, output escaped")
+ok(call("GET", "/komahon/stats?k=wrong")[0] == 404 and call("GET", "/komahon/stats")[0] == 404, "no page without the token")
+gate.STATS_TOKEN = ""
+ok(call("GET", "/komahon/stats?k=")[0] == 404, "no token set: no page")
 
 print("public gate checks passed: %d" % n)
