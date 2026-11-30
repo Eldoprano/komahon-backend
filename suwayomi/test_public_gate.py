@@ -138,4 +138,23 @@ ok("127.0.0.1" not in raw, "no address stored")
 gate.STATS.reset(gate.STATS.day)  # a restart on the same day keeps the counts
 ok(gate.STATS.clients_before == 1 and gate.STATS.c["chapters"]["42"] == 1, "counts survive a restart")
 
+# Original page addresses.
+du = gate.direct_url
+ok(du("", "https://i1.example.net/g/1/12.jpg") == "https://i1.example.net/g/1/12.jpg", "absolute address")
+ok(du("https://node.example.network,https://api.example.org/at-home/x,1796039453327", "/data/abc/1.jpg")
+   == "https://node.example.network/data/abc/1.jpg", "server plus path")
+for bad in ("https://127.0.0.1/?is_gif=false#00ab", "http://localhost/x.jpg", "http://192.168.1.4/x.jpg",
+            "http://[::1]/x", "ftp://example.org/x.jpg", "", "/data/x.jpg", "//cdn.example.org/x.jpg"):
+    ok(du("", bad) is None, "not direct: " + bad)
+gate.PAGES.rows = lambda ch: [(1, "", "https://cdn.example.org/b.jpg", 77), (0, "", "https://127.0.0.1/x", 77)] if ch == 5 else []
+gate.PAGES.referers["77"] = "https://site.example.org/"
+gate.RATES["graphql"] = (10.0, 150.0)
+code, body = call("GET", "/komahon/v1/chapter/5/pages")
+d = json.loads(body)
+ok(code == 200 and d["referer"] == "https://site.example.org/" and d["pages"] == ["https://cdn.example.org/b.jpg", None],
+   "pages endpoint")
+code, body = call("GET", "/komahon/v1/chapter/6/pages")
+ok(code == 200 and json.loads(body)["pages"] == [], "chapter without fetched pages")
+ok(call("GET", "/komahon/v1/chapter/x/pages")[0] == 404, "bad chapter id")
+
 print("public gate checks passed: %d" % n)

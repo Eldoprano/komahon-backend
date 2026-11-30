@@ -13,6 +13,12 @@ Let through:
                      uninstalling; no settings, repositories, backups or
                      source preferences.
   GET  /api/v1/...   cover, page and icon images (IMAGE_PATH).
+  GET  /komahon/v1/chapter/<id>/pages
+                     the original image address of each page of a chapter
+                     whose pages were fetched, and the Referer its site wants,
+                     so a reader can download the images itself and use the
+                     /api/v1 page only when that fails (needs Suwayomi on
+                     PostgreSQL and python3-psycopg2).
 Everything else gets 403 (GraphQL) or 404 (other paths), with a GraphQL-style
 error body the app shows as is.
 
@@ -22,7 +28,7 @@ concurrent requests to Suwayomi, so one client cannot starve the rest.
 Settings come from the environment (see suwayomi-public-gate.service):
 SUWAYOMI_CONF (server.conf, for the login), UPSTREAM, LISTEN_PORT.
 Needs python3-graphql-core (Debian package)."""
-import base64, collections, hashlib, http.server, json, os, re, secrets, socketserver, sys, threading, time, urllib.error, urllib.request
+import base64, collections, hashlib, http.server, json, os, re, secrets, socketserver, sys, threading, time, urllib.error, urllib.parse, urllib.request
 
 from graphql.language import ast
 from graphql.language.parser import parse
@@ -54,6 +60,8 @@ MUTATIONS = {
 IMAGE_PATH = re.compile(
     r"^/api/v1/(manga/\d+/thumbnail|manga/\d+/chapter/\d+/page/\d+"
     r"|extension/icon/[A-Za-z0-9._-]+|source/-?\d+/icon)(\?[A-Za-z0-9=&._%-]*)?$")
+
+PAGES_PATH = re.compile(r"^/komahon/v1/chapter/(\d+)/pages$")
 
 # Requests per second and burst, per client address. Generous: a new user
 # installs many extensions and browses a lot at first.
@@ -243,6 +251,98 @@ def server_auth():
 
 
 AUTH = server_auth()
+
+
+def conf_value(key):
+    try:
+        m = re.search(r'^server\.%s = "?([^"#\n]*?)"?\s*(#.*)?$' % key, open(CONF).read(), re.M)
+    except OSError:
+        return ""
+    return m.group(1).strip() if m else ""
+
+
+class Pages:
+    """Original image addresses from Suwayomi's PostgreSQL database. Suwayomi
+    stores them when it fetches a chapter's page list but does not hand them
+    out. Read-only; one connection, reopened when it breaks."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.conn = None
+        self.referers = {}
+
+    def connect(self):
+        import psycopg2  # only needed for this endpoint
+        url = urllib.parse.urlsplit("//" + conf_value("databaseUrl").split("://", 1)[-1])
+        conn = psycopg2.connect(host=url.hostname or "localhost", port=url.port or 5432,
+                                dbname=url.path.strip("/") or "suwayomi", user=conf_value("databaseUsername"),
+                                password=conf_value("databasePassword"), connect_timeout=5)
+        conn.set_session(readonly=True, autocommit=True)
+        return conn
+
+    def rows(self, chapter):
+        with self.lock:
+            for attempt in (0, 1):
+                try:
+                    if self.conn is None:
+                        self.conn = self.connect()
+                    with self.conn.cursor() as cur:
+                        cur.execute("SELECT p.index, p.url, p.image_url, m.source FROM suwayomi.page p"
+                                    " JOIN suwayomi.chapter c ON c.id = p.chapter"
+                                    " JOIN suwayomi.manga m ON m.id = c.manga"
+                                    " WHERE p.chapter = %s ORDER BY p.index", (chapter,))
+                        return cur.fetchall()
+                except Exception:
+                    try:
+                        self.conn and self.conn.close()
+                    except Exception:
+                        pass
+                    self.conn = None
+                    if attempt:
+                        raise
+
+    def referer(self, source):
+        source = str(source)
+        if source not in self.referers:
+            req = urllib.request.Request(UPSTREAM + "/api/graphql", json.dumps(
+                {"query": "query($id:LongString!){source(id:$id){baseUrl}}", "variables": {"id": source}}).encode(),
+                {"Content-Type": "application/json", **({"Authorization": AUTH} if AUTH else {})})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                base = ((json.load(r).get("data") or {}).get("source") or {}).get("baseUrl") or ""
+            if len(self.referers) > 5000:
+                self.referers.clear()
+            self.referers[source] = base.rstrip("/") + "/" if base.startswith("http") else ""
+        return self.referers[source]
+
+
+def direct_url(url, image_url):
+    """The address a reader can fetch itself, or None. Absolute addresses
+    pass unless they point at this machine or a private network (some
+    extensions route images through a local proxy). MangaDex-style pages keep
+    the image path in image_url and the server in the first part of url."""
+    image_url = (image_url or "").strip()
+    if image_url.startswith("/") and not image_url.startswith("//"):
+        base = (url or "").split(",")[0].strip()
+        if not re.match(r"^https?://[^/]+$", base.rstrip("/")):
+            return None
+        image_url = base.rstrip("/") + image_url
+    parts = urllib.parse.urlsplit(image_url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return None
+    host = parts.hostname.lower()
+    if host == "localhost" or host.endswith(".local") or host.endswith(".localhost"):
+        return None
+    try:
+        import ipaddress
+        ip = ipaddress.ip_address(host)
+        if not ip.is_global:
+            return None
+    except ValueError:
+        pass
+    return image_url
+
+
+PAGES = Pages()
 SLOTS = threading.BoundedSemaphore(MAX_UPSTREAM)
 BUCKETS, BUCKETS_LOCK = {}, threading.Lock()
 
@@ -314,7 +414,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
         finally:
             SLOTS.release()
 
+    def pages(self, chapter):
+        if not allow(self.client(), "graphql"):
+            return self.refuse(429, "Too many requests. Slow down a little.")
+        try:
+            rows = PAGES.rows(chapter)
+            referer = PAGES.referer(rows[0][3]) if rows else ""
+        except Exception as e:
+            return self.refuse(503, "Page addresses are not available here (%s)." % type(e).__name__)
+        body = json.dumps({"chapter": chapter, "referer": referer,
+                           "pages": [direct_url(url, image_url) for _, url, image_url, _ in rows]})
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body.encode())
+        STATS.hit(self.client(), ["pages"])
+
     def do_GET(self):
+        m = PAGES_PATH.match(self.path)
+        if m:
+            return self.pages(int(m.group(1)))
         if not IMAGE_PATH.match(self.path):
             return self.refuse(404, "Not found.")
         if not allow(self.client(), "image"):

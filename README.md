@@ -274,7 +274,16 @@ Reference deployment: a Debian VPS with 2 GB RAM. The app's docs
   With `STATS_DIR` set it keeps anonymous daily counts: different clients
   (a hash with a salt that lives only in memory and changes daily; no
   address is stored), chapters opened, sources browsed, extensions
-  installed, image traffic. `komahon-stats [days]` prints them by source. Needs `python3-graphql-core` (Debian package, 2.x).
+  installed, image traffic. `komahon-stats [days]` prints them by source.
+  `GET /komahon/v1/chapter/<id>/pages` gives the address of each page image
+  on the source's own site (after the app fetched the chapter's pages) and
+  the Referer that site expects. The app downloads pages from there first
+  and from the server only when that fails, so most image traffic never
+  touches the server. Pages behind a local proxy or private address (some
+  extensions, e.g. Hitomi) come back as `null`. This needs Suwayomi on
+  PostgreSQL (`server.databaseType = POSTGRESQL`; H2 cannot be read while
+  Suwayomi runs) and `python3-psycopg2`; the gate reads the database login
+  from `server.conf`, read-only. Needs `python3-graphql-core` (Debian package, 2.x).
   Checks: `uv run --with graphql-core==2.3.2 python3 suwayomi/test_public_gate.py`.
 - `suwayomi-jpeg-proxy` + `.service`: port 4568, mount it at `/jpeg/` on the
   same host (Caddy `handle_path /jpeg/*`); turns AVIF pages into JPEG. On a
@@ -307,7 +316,10 @@ The web UI is not reachable from outside then; use it through SSH:
 `ssh -L 4567:127.0.0.1:4567 your-server`, then open http://localhost:4567.
 
 ```sh
-sudo apt install python3-graphql-core
+sudo apt install python3-graphql-core python3-psycopg2
+# Suwayomi on PostgreSQL (before its first start, or it starts over empty):
+sudo -u postgres psql -c "CREATE ROLE suwayomi LOGIN PASSWORD '<random>'" -c "CREATE DATABASE suwayomi OWNER suwayomi"
+# server.conf: server.databaseType = POSTGRESQL, databaseUsername = "suwayomi", databasePassword = "<random>"
 sudo install -m 755 suwayomi/suwayomi-public-gate suwayomi/komahon-stats suwayomi/suwayomi-jpeg-proxy suwayomi/suwayomi-update-extensions suwayomi/suwayomi-trim-extensions /usr/local/bin/
 sudo install -m 644 suwayomi/*.service suwayomi/*.timer /etc/systemd/system/
 sudo systemctl daemon-reload
@@ -338,7 +350,9 @@ people reading at the same moment. Long before that, traffic and the
 manga sites themselves set the limit: every chapter passes through the
 server twice (in from the site, out to the reader), and many readers on
 one server all reach the sites from one address, which some sites slow
-down or block.
+down or block. Page images the app can download from the site itself
+(about 80% in a first test: MangaFire, NHentai, MangaDex yes; Hitomi no)
+skip the server, which leaves it mostly chapter lists and page lists.
 
 History: `login/` and `backup/` added 2026-11-29; `logs/` started in the author's website backend (2026-11-29);
 `suwayomi/` moved here from the app repository's `tools/suwayomi-vps/`.
