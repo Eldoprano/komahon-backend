@@ -1,3 +1,5 @@
 config.env
 __pycache__/
 *-results.json
+selfhost/.env
+selfhost/mangalibrary-config.json

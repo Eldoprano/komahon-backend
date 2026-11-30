@@ -40,13 +40,27 @@ gate keeps the number of requests Suwayomi makes to them small:
   - The daily counts say, per source, how many requests still went to the
     site through the server and how many were answered from memory.
 
+A server for one person or household (selfhost/) sets GATE_LOGIN instead:
+every request must then carry that login (HTTP Basic, the "Suwayomi login"
+of the app), and whoever has it may do anything through /api/graphql, as on
+their own Suwayomi: repositories, settings, uninstalling. The page and cover
+addresses, the per-source limits and /jpeg/ work the same.
+
 Settings come from the environment (see suwayomi-public-gate.service):
-SUWAYOMI_CONF (server.conf, for the login), UPSTREAM, LISTEN_PORT,
-FETCH_CACHE_MB (memory for kept answers, default 128; 0 keeps none;
-the least recently used go first when it is full), SHORT_PAGES,
-STATS_TOKEN (opens the stats page /komahon/stats?k=<token>).
+SUWAYOMI_CONF (server.conf, for the login), UPSTREAM, LISTEN_HOST,
+LISTEN_PORT, FETCH_CACHE_MB (memory for kept answers, default 128; 0 keeps
+none; the least recently used go first when it is full), SHORT_PAGES,
+STATS_TOKEN (opens the stats page /komahon/stats?k=<token>),
+GATE_LOGIN ("user:password": the login mode above),
+JPEG_PROXY (address of suwayomi-jpeg-proxy: GET /jpeg/<image path> is
+answered through it, so one port serves everything),
+TRUST_FORWARDED (0: ignore X-Forwarded-For, for a gate that clients reach
+without a reverse proxy).
+Where there is no server.conf to read (containers), Suwayomi's login and
+database come from AUTH_USERNAME, AUTH_PASSWORD, DATABASE_URL,
+DATABASE_USERNAME and DATABASE_PASSWORD, named as in Suwayomi's Docker image.
 Needs python3-graphql-core (Debian package)."""
-import base64, collections, hashlib, http.server, json, os, re, secrets, socketserver, sys, threading, time, urllib.error, urllib.parse, urllib.request
+import base64, collections, hashlib, hmac, http.server, json, os, re, secrets, socketserver, sys, threading, time, urllib.error, urllib.parse, urllib.request
 
 from graphql.language import ast
 from graphql.language.parser import parse
@@ -58,9 +72,14 @@ except ImportError:
     HOME_CACHE = None
 
 UPSTREAM = os.environ.get("UPSTREAM", "http://127.0.0.1:4567")
-LISTEN = ("127.0.0.1", int(os.environ.get("LISTEN_PORT", "4569")))
+LISTEN = (os.environ.get("LISTEN_HOST", "127.0.0.1"), int(os.environ.get("LISTEN_PORT", "4569")))
 CONF = os.environ.get("SUWAYOMI_CONF", "/var/lib/suwayomi/data/server.conf")
 MAX_BODY = 256 * 1024
+# "user:password": only requests with this login pass, and they may do
+# anything (a server of one's own). Empty: the shared server, open to read.
+GATE_LOGIN = os.environ.get("GATE_LOGIN", "")
+JPEG_PROXY = os.environ.get("JPEG_PROXY", "").rstrip("/")
+TRUST_FORWARDED = os.environ.get("TRUST_FORWARDED", "1") != "0"
 MAX_UPSTREAM = int(os.environ.get("MAX_UPSTREAM", "12"))
 UPSTREAM_WAIT = 30          # seconds a request may wait for a free slot
 TIMEOUT = 120               # seconds for Suwayomi to answer (slow sources)
@@ -116,7 +135,8 @@ SOURCE_WAIT = 20            # seconds a request may wait for its turn
 
 # Requests per second and burst, per client address. Generous: a new user
 # installs many extensions and browses a lot at first.
-RATES = {"graphql": (10.0, 150.0), "image": (30.0, 400.0)}
+RATES = {"graphql": (10.0, 150.0), "image": (30.0, 400.0),
+         "login": (0.2, 10.0)}  # wrong logins (GATE_LOGIN): ten, then one every five seconds
 
 # Anonymous daily counts (see Stats). STATS_DIR empty: off.
 STATS_DIR = os.environ.get("STATS_DIR", "")
@@ -313,6 +333,9 @@ def check(query, variables):
 
 
 def server_auth():
+    if os.environ.get("AUTH_USERNAME"):
+        login = "%s:%s" % (os.environ["AUTH_USERNAME"], os.environ.get("AUTH_PASSWORD", ""))
+        return "Basic " + base64.b64encode(login.encode()).decode()
     try:
         conf = open(CONF).read()
     except OSError:
@@ -328,7 +351,25 @@ def server_auth():
 AUTH = server_auth()
 
 
+CONF_ENV = {"databaseUrl": "DATABASE_URL", "databaseUsername": "DATABASE_USERNAME",
+            "databasePassword": "DATABASE_PASSWORD"}
+
+
+def login_ok(header):
+    """Whether an Authorization header carries GATE_LOGIN."""
+    kind, _, value = (header or "").partition(" ")
+    if kind.lower() != "basic":
+        return False
+    try:
+        given = base64.b64decode(value.strip(), validate=True)
+    except ValueError:
+        return False
+    return hmac.compare_digest(given, GATE_LOGIN.encode())
+
+
 def conf_value(key):
+    if os.environ.get(CONF_ENV.get(key, "")):
+        return os.environ[CONF_ENV[key]]
     try:
         m = re.search(r'^server\.%s = "?([^"#\n]*?)"?\s*(#.*)?$' % key, open(CONF).read(), re.M)
     except OSError:
@@ -676,8 +717,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def client(self):
         # Caddy sets X-Forwarded-For to the real client; only Caddy reaches us.
-        fwd = self.headers.get("X-Forwarded-For", "")
+        fwd = self.headers.get("X-Forwarded-For", "") if TRUST_FORWARDED else ""
         return fwd.split(",")[0].strip() or self.client_address[0]
+
+    def logged_in(self):
+        """With GATE_LOGIN: True when the request carries it; otherwise it
+        is answered here (401, or 429 after too many wrong tries) and False
+        comes back. Without GATE_LOGIN everybody may read: True."""
+        if not GATE_LOGIN or login_ok(self.headers.get("Authorization")):
+            return True
+        if not allow(self.client(), "login"):
+            self.refuse(429, "Too many wrong logins. Wait a minute.")
+            return False
+        body = json.dumps({"errors": [{"message": "This server needs its login (Settings → Suwayomi server)."}]}).encode()
+        self.close_connection = True  # the request's body was not read
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="KomaHon"')
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        return False
 
     def reply(self, code, body, ctype="application/json"):
         if isinstance(body, str):
@@ -691,11 +751,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def refuse(self, code, message):
         self.reply(code, json.dumps({"errors": [{"message": message}]}))
 
-    def forward(self, method, path, body=None, ctype=None, cache_key=None):
+    def forward(self, method, path, body=None, ctype=None, cache_key=None, base=None):
         if not SLOTS.acquire(timeout=UPSTREAM_WAIT):
             return self.refuse(503, "The server is busy. Try again in a minute.")
         try:
-            req = urllib.request.Request(UPSTREAM + path, data=body, method=method)
+            req = urllib.request.Request((base or UPSTREAM) + path, data=body, method=method)
             if AUTH:
                 req.add_header("Authorization", AUTH)
             if ctype:
@@ -777,10 +837,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 CACHE.end(key)
         self.reply(status, data, ctype)
 
-    def site_image(self):
+    def site_image(self, path):
         """Before the server fetches a page or a cover for a reader: wait
         for the source's turn and count it. False when refused."""
-        m = MANGA_IMAGE.match(self.path)
+        m = MANGA_IMAGE.match(path)
         if not m:
             return True
         source = SOURCES.of("manga", int(m.group(1)))
@@ -864,6 +924,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body.encode())
 
     def do_GET(self):
+        if not self.logged_in():
+            return
         m = STATS_PATH.match(self.path)
         if m:
             return self.stats_page(m.group(1), m.group(2))
@@ -873,28 +935,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
         m = COVERS_PATH.match(self.path)
         if m:
             return self.covers(sorted({int(i) for i in m.group(1).split(",")}))
-        if not IMAGE_PATH.match(self.path):
+        path, jpeg = self.path, False
+        if JPEG_PROXY and path.startswith("/jpeg/"):  # the same image, AVIF turned into JPEG
+            path, jpeg = path[5:], True
+        if not IMAGE_PATH.match(path):
             return self.refuse(404, "Not found.")
         if not allow(self.client(), "image"):
             return self.refuse(429, "Too many requests. Slow down a little.")
-        key = home_cache_key(self.path)
+        key = None if jpeg else home_cache_key(path)
         data = HOME_CACHE.get(key) if key else None
         if data is not None:
             self.reply(200, data, HOME_CACHE.content_type(data))
             return STATS.hit(self.client(), image_bytes=len(data))
-        if not self.site_image():  # only what the home cache does not have goes to the site
+        if not self.site_image(path):  # only what the home cache does not have goes to the site
             return
-        sent = self.forward("GET", self.path, cache_key=key)
+        sent = self.forward("GET", path, cache_key=key, base=JPEG_PROXY if jpeg else None)
         STATS.hit(self.client(), image_bytes=sent or 0)
 
     def do_POST(self):
+        if not self.logged_in():
+            return
         if self.path.split("?")[0] != "/api/graphql":
             return self.refuse(404, "Not found.")
         if not allow(self.client(), "graphql"):
             return self.refuse(429, "Too many requests. Slow down a little.")
         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if ctype != "application/json":
-            return self.refuse(403, "This server is shared, so uploads are not allowed here.")
+            return self.refuse(403, "Uploads go to Suwayomi itself, not through this address." if GATE_LOGIN
+                               else "This server is shared, so uploads are not allowed here.")
         try:
             length = int(self.headers.get("Content-Length") or "0")
         except ValueError:
@@ -910,7 +978,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             for item in (payload if isinstance(payload, list) else [payload]):
                 if not isinstance(item, dict):
                     raise Refused("The request could not be read.")
-                check(item.get("query"), item.get("variables"))
+                if not GATE_LOGIN:  # with a login it is the owner's server: nothing is refused
+                    check(item.get("query"), item.get("variables"))
         except Refused as r:
             return self.refuse(403, str(r))
         ops, sources, installs, chapters = [], [], [], []
@@ -946,7 +1015,10 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 if __name__ == "__main__":
     if AUTH is None:
         print("warning: no Basic auth in %s; requests go to Suwayomi without a login" % CONF, flush=True)
-    print("komahon gate on %s:%d -> %s" % (LISTEN[0], LISTEN[1], UPSTREAM), flush=True)
+    if GATE_LOGIN and ":" not in GATE_LOGIN:
+        sys.exit("GATE_LOGIN must be user:password")
+    print("komahon gate on %s:%d -> %s (%s)" % (LISTEN[0], LISTEN[1], UPSTREAM,
+          "login required" if GATE_LOGIN else "open to read"), flush=True)
     if STATS_DIR:
         threading.Thread(target=STATS.flush_loop, daemon=True).start()
     Server(LISTEN, Handler).serve_forever()

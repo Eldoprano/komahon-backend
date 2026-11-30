@@ -7,7 +7,7 @@ the login. Anything that is not AVIF is returned unchanged."""
 import http.server, os, subprocess, sys, tempfile, time, urllib.error, urllib.request
 
 UPSTREAM = os.environ.get("UPSTREAM", "http://127.0.0.1:4567")  # the public gate on a shared server
-LISTEN = ("127.0.0.1", 4568)
+LISTEN = (os.environ.get("LISTEN_HOST", "127.0.0.1"), 4568)
 MAX_BYTES = 32 * 1024 * 1024
 QUALITY = "82"
 

@@ -16,8 +16,70 @@ Each part is independent.
 | `backup/` | Backup drop: the e-reader shows a QR code, the phone uploads a Mihon backup it encrypted in the browser, the e-reader downloads and restores it, the server deletes it | PocketBase JS hooks (no migration) |
 | `suwayomi/` | Suwayomi-Server, shared safely: a public gate that lets anyone read and install extensions but not change the server, AVIF→JPEG proxy for e-readers, timers that update installed extensions and keep them under a size limit | systemd units, small scripts |
 | `ops/` | A usage alert (ntfy) for when CPU, memory, traffic or disk use is high | systemd timer, small script |
+| `selfhost/` | A server for yourself in one command: Suwayomi, PostgreSQL, the gate (with a login) and the JPEG proxy | Docker Compose |
 
-## Your own server
+## A server for yourself
+
+If the shared KomaHon server is slow, blocked or gone, run your own on any
+machine that stays on (a home server, a Raspberry Pi, an old laptop, a VPS):
+
+```sh
+git clone https://github.com/Eldoprano/komahon-backend
+cd komahon-backend/selfhost
+./setup.sh
+```
+
+It needs Docker, starts everything, and prints the address and login for
+the Kobo. It also writes a settings file that sets up KomaHon when copied
+to the Kobo. Details, HTTPS and updating: [selfhost/README.md](selfhost/README.md).
+
+### Let an agent do it
+
+Paste one of these into a coding agent that can run commands (Claude Code,
+for example), on the machine named in the prompt.
+
+On the machine that will be the server:
+
+```text
+Set up a KomaHon server on this machine. Clone
+https://github.com/Eldoprano/komahon-backend (or use my copy) and follow
+selfhost/README.md. Check first that Docker with the Compose plugin is
+installed and running; if not, tell me how to install it and wait. Run
+selfhost/setup.sh, check that the server answers, then tell me the address,
+username and password to put on my Kobo and where mangalibrary-config.json
+is. Don't open ports on my router and change nothing else on this machine.
+```
+
+To update it later:
+
+```text
+Update my KomaHon server: in my komahon-backend folder run git pull, then
+selfhost/setup.sh, as selfhost/README.md says. Keep selfhost/.env and the
+Docker volumes. Tell me whether it is up again and which Suwayomi version
+it runs now.
+```
+
+On the computer the Kobo is plugged into:
+
+```text
+Set up my Kobo for my own KomaHon server. The settings file is
+selfhost/mangalibrary-config.json in my komahon-backend folder on the
+server (selfhost/setup.sh show writes it again); if the server is another
+machine, ask me how to get the file. Ask me whether to add a Mihon backup
+to restore, SyncYomi or tracker tokens, and fill those into a copy as
+tools/config-template.json in https://github.com/Eldoprano/KomaHon
+describes; a backup file goes next to it on the Kobo, with "backup" set to
+its file name. Copy the result to the top folder of the Kobo as
+mangalibrary-config.json. Never print the passwords and tokens in it, and
+delete your working copies. Then tell me to eject the Kobo, open KomaHon
+with Wi-Fi on and tap Apply.
+```
+
+## Your own shared server
+
+The rest of this README is the reference deployment behind the public
+KomaHon server: the parts as systemd units and PocketBase hooks, for a
+server that many readers share.
 
 Server names are never committed. Copy the example config and fill it in:
 
@@ -311,6 +373,19 @@ Reference deployment: a Debian VPS with 2 GB RAM. The app's docs
   - `komahon-stats` lists per source what still reached the site through
     the server: fetches passed on and answered from memory, chapters
     opened, page images and covers the server fetched, requests refused.
+
+  With `GATE_LOGIN=user:password` the gate is the front door of a server
+  for one person instead (`selfhost/`): every request needs that login as
+  HTTP Basic auth (the Suwayomi login of the app; 401 without it, and
+  wrong tries are slowed down), and with it nothing is refused, so the
+  owner changes repositories and settings and uninstalls extensions from
+  the app. Page and cover addresses and the per-source limits work as
+  above. More settings for a gate without systemd and Caddy around it:
+  `LISTEN_HOST`; `JPEG_PROXY` (the gate answers `/jpeg/…` through the JPEG
+  proxy itself, so one port is enough); `TRUST_FORWARDED=0` (ignore
+  `X-Forwarded-For` when clients connect directly); and Suwayomi's login
+  and database from `AUTH_USERNAME`, `AUTH_PASSWORD`, `DATABASE_URL`,
+  `DATABASE_USERNAME`, `DATABASE_PASSWORD` instead of `server.conf`.
   Checks: `uv run --with graphql-core==2.3.2 python3 suwayomi/test_public_gate.py`.
 - `suwayomi-jpeg-proxy` + `.service`: port 4568, mount it at `/jpeg/` on the
   same host (Caddy `handle_path /jpeg/*`); turns AVIF pages into JPEG. On a

@@ -1,0 +1,89 @@
+# A KomaHon server of one's own: Suwayomi, its database, and the gate the
+# Kobo talks to. Start it with ./setup.sh, which writes .env first.
+name: komahon
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: suwayomi
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run ./setup.sh, it writes .env}
+      POSTGRES_DB: suwayomi
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U suwayomi -d suwayomi"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  suwayomi:
+    image: ghcr.io/suwayomi/suwayomi-server:stable
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      TZ: ${TZ:-Etc/UTC}
+      AUTH_MODE: basic_auth
+      AUTH_USERNAME: ${KOMAHON_USER:?}
+      AUTH_PASSWORD: ${KOMAHON_PASSWORD:?}
+      DATABASE_TYPE: POSTGRESQL
+      DATABASE_URL: postgresql://db:5432/suwayomi
+      DATABASE_USERNAME: suwayomi
+      DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?}
+      EXTENSION_STORES: ${EXTENSION_STORES:-["https://github.com/keiyoushi/extensions/raw/repo/index.pb"]}
+    volumes:
+      - suwayomi:/home/suwayomi/.local/share/Tachidesk
+    ports:
+      # Suwayomi's own web UI, for this machine only (same login).
+      - "127.0.0.1:${SUWAYOMI_PORT:-4567}:4567"
+
+  gate:
+    build:
+      context: ..
+      dockerfile: selfhost/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - suwayomi
+      - jpeg
+    environment:
+      UPSTREAM: http://suwayomi:4567
+      LISTEN_HOST: 0.0.0.0
+      LISTEN_PORT: "4569"
+      GATE_LOGIN: ${KOMAHON_USER:?}:${KOMAHON_PASSWORD:?}
+      AUTH_USERNAME: ${KOMAHON_USER:?}
+      AUTH_PASSWORD: ${KOMAHON_PASSWORD:?}
+      DATABASE_URL: postgresql://db:5432/suwayomi
+      DATABASE_USERNAME: suwayomi
+      DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?}
+      JPEG_PROXY: http://jpeg:4568
+      # One household: every request goes to the site, nothing is kept.
+      FETCH_CACHE_MB: "0"
+      # 1 when a reverse proxy (Caddy) on this machine is the only way in.
+      TRUST_FORWARDED: ${TRUST_FORWARDED:-0}
+    ports:
+      # The one address the Kobo uses.
+      - "${KOMAHON_BIND:-0.0.0.0}:${KOMAHON_PORT:-4569}:4569"
+    healthcheck:
+      test: ["CMD", "python3", "-I", "/app/healthcheck.py"]
+      interval: 10s
+      timeout: 10s
+      retries: 3
+      start_period: 300s
+      start_interval: 5s
+
+  jpeg:
+    build:
+      context: ..
+      dockerfile: selfhost/Dockerfile
+    restart: unless-stopped
+    command: ["python3", "-I", "/app/suwayomi-jpeg-proxy"]
+    environment:
+      UPSTREAM: http://suwayomi:4567
+      LISTEN_HOST: 0.0.0.0
+
+volumes:
+  db:
+  suwayomi:

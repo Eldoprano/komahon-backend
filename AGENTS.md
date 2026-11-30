@@ -30,4 +30,11 @@ Read README.md first.
   `login/test_login_relay.py`, `backup/test_backup_drop.py`),
   never the live one. They stream `PASS` lines and checkpoint to
   `*-results.json` (untracked).
+- **`selfhost/`** is the Docker Compose setup for one person's server.
+  `setup.sh` writes `selfhost/.env` and `selfhost/mangalibrary-config.json`
+  (a login; untracked, never print them). To try it next to a running one:
+  `COMPOSE_PROJECT_NAME=komahon-test KOMAHON_BIND=127.0.0.1 KOMAHON_PORT=45690 SUWAYOMI_PORT=45670 selfhost/setup.sh`,
+  and afterwards `docker compose -p komahon-test down -v --rmi all` (the
+  images take about 3 GB). The shared server keeps running the systemd
+  units; `GATE_LOGIN` is never set there.
 - No Modal, no volumes.

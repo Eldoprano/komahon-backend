@@ -130,6 +130,9 @@ call("POST", "/api/graphql", json.dumps({"query": 'mutation($s:LongString!){fetc
                                          "variables": {"s": "77"}}).encode())
 call("POST", "/api/graphql", json.dumps({"query": 'mutation{updateExtension(input:{id:"eu.kanade.x",patch:{install:true}}){extension{name}}}'}).encode())
 call("POST", "/api/graphql", json.dumps({"query": "mutation{fetchChapterPages(input:{chapterId:42}){pages}}"}).encode())
+deadline = time.monotonic() + 2  # a request is counted after its answer went out
+while not gate.STATS.c["chapters"].get("42") and time.monotonic() < deadline:
+    time.sleep(0.02)
 with gate.STATS.lock:
     gate.STATS.flush_locked()
 files = os.listdir(STATS)
@@ -288,5 +291,70 @@ ok(code == 200 and b"days=3 &lt;b&gt;" in body, "stats page with the token, outp
 ok(call("GET", "/komahon/stats?k=wrong")[0] == 404 and call("GET", "/komahon/stats")[0] == 404, "no page without the token")
 gate.STATS_TOKEN = ""
 ok(call("GET", "/komahon/stats?k=")[0] == 404, "no token set: no page")
+
+# A server of one's own (GATE_LOGIN): nothing without the login, everything with it.
+import base64
+def basic(login):
+    return "Basic " + base64.b64encode(login.encode()).decode()
+gate.GATE_LOGIN = "reader:s3cret:with-colon"
+mine = basic("reader:s3cret:with-colon")
+before = len(seen)
+SET = json.dumps({"query": 'mutation{setSettings(input:{settings:{extensionRepos:["https://repo.example.org/index.min.json"]}}){clientMutationId}}'}).encode()
+for auth in (None, basic("reader:wrong"), basic("reader:"), "Bearer abc", "Basic !!!", basic("u:p")):
+    code, body = call("POST", "/api/graphql", SET, auth=auth)
+    ok(code == 401 and "login" in json.loads(body)["errors"][0]["message"], "no or wrong login: 401 (%s)" % (auth or "none")[:12])
+ok(call("GET", "/api/v1/manga/12/thumbnail")[0] == 401 and call("GET", "/komahon/v1/chapter/5/pages")[0] == 401
+   and call("GET", "/komahon/v1/covers?ids=1")[0] == 401 and call("GET", "/")[0] == 401, "images and addresses need the login too")
+ok(len(seen) == before, "nothing reaches Suwayomi without the login")
+code, _ = call("POST", "/api/graphql", SET, auth=mine)
+ok(code == 200 and len(seen) == before + 1 and seen[-1][2] == "Basic dTpw", "with the login the owner changes settings; Suwayomi gets its own login")
+code, _ = call("POST", "/api/graphql", json.dumps({"query": 'mutation{updateExtension(input:{id:"x",patch:{uninstall:true}}){extension{name}}}'}).encode(), auth=mine)
+ok(code == 200, "the owner uninstalls an extension")
+ok(call("POST", "/api/graphql", b"[1]", auth=mine)[0] == 403 and call("POST", "/api/graphql", b"--x\r\n", ctype="multipart/form-data; boundary=x", auth=mine)[0] == 403,
+   "what is not a GraphQL request is still refused")
+code, body = call("GET", "/komahon/v1/chapter/5/pages", auth=mine)
+ok(code == 200 and json.loads(body)["pages"][0] == "https://cdn.example.org/b.jpg", "page addresses with the login")
+ok(call("GET", "/api/v1/settings", auth=mine)[0] == 404, "other paths stay closed")
+gate.BUCKETS.clear()
+codes = [call("GET", "/", auth=basic("reader:guess%d" % i))[0] for i in range(12)]
+ok(codes[:10] == [401] * 10 and codes[10:] == [429, 429], "wrong logins are slowed down")
+ok(call("GET", "/api/v1/manga/13/thumbnail", auth=mine)[0] == 200, "the right login still passes meanwhile")
+gate.TRUST_FORWARDED = False
+req = urllib.request.Request("http://127.0.0.1:47569/", headers={"X-Forwarded-For": "203.0.113.9", "Authorization": basic("reader:x")})
+try:
+    urllib.request.urlopen(req, timeout=10); code = 200
+except urllib.error.HTTPError as e:
+    code = e.code
+ok(code == 429, "without a reverse proxy a made-up X-Forwarded-For does not reset the limit")
+gate.TRUST_FORWARDED = True
+gate.BUCKETS.clear()
+
+# /jpeg/: the same image through the JPEG proxy, on the same port.
+jpeg_seen = []
+class Jpeg(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        jpeg_seen.append((self.path, self.headers.get("Authorization")))
+        self.send_response(200); self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", "3"); self.end_headers(); self.wfile.write(b"JPG")
+jp = http.server.HTTPServer(("127.0.0.1", 47568), Jpeg)
+threading.Thread(target=jp.serve_forever, daemon=True).start()
+ok(call("GET", "/jpeg/api/v1/manga/13/chapter/3/page/0", auth=mine)[0] == 404, "no /jpeg/ unless a proxy is set")
+gate.JPEG_PROXY = "http://127.0.0.1:47568"
+code, body = call("GET", "/jpeg/api/v1/manga/13/chapter/3/page/0", auth=mine)
+ok(code == 200 and body == b"JPG" and jpeg_seen == [("/api/v1/manga/13/chapter/3/page/0", "Basic dTpw")], "/jpeg/ page goes to the proxy with Suwayomi's login")
+ok(call("GET", "/jpeg/api/v1/settings", auth=mine)[0] == 404 and call("GET", "/jpeg/api/v1/manga/13/chapter/3/page/0")[0] == 401
+   and len(jpeg_seen) == 1, "/jpeg/ takes image paths only, and the login")
+gate.GATE_LOGIN, gate.JPEG_PROXY = "", ""
+code, body = call("POST", "/api/graphql", SET)
+ok(code == 403 and "shared" in json.loads(body)["errors"][0]["message"], "without GATE_LOGIN the shared rules are back")
+
+# Suwayomi's login and database from the environment (containers have no server.conf).
+os.environ.update(AUTH_USERNAME="a", AUTH_PASSWORD="b:c", DATABASE_URL="postgresql://db:5432/suwayomi", DATABASE_USERNAME="dbu")
+ok(gate.server_auth() == basic("a:b:c") and gate.conf_value("databaseUrl") == "postgresql://db:5432/suwayomi"
+   and gate.conf_value("databaseUsername") == "dbu" and gate.conf_value("databasePassword") == "", "login and database from the environment")
+for k in ("AUTH_USERNAME", "AUTH_PASSWORD", "DATABASE_URL", "DATABASE_USERNAME"):
+    del os.environ[k]
+ok(gate.server_auth() == "Basic dTpw", "and from server.conf otherwise")
 
 print("public gate checks passed: %d" % n)
