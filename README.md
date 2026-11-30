@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo.png" alt="KomaHon logo" width="200">
+</p>
+
 # KomaHon backend
 
 Server-side pieces for [KomaHon](https://github.com/Eldoprano/KomaHon), the
