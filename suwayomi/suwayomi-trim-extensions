@@ -1,0 +1,87 @@
+#!/usr/bin/python3 -I
+"""Keep the installed extensions of a shared Suwayomi server under a size
+limit. When they take more than LIMIT_MB, the ones used least recently are
+uninstalled until they fit in 80% of it. An extension counts as used when
+any manga from its sources was fetched (opened or refreshed); one used in
+the last KEEP_DAYS days is never removed. A removed extension is installed
+again the next time somebody opens a manga from it.
+
+Environment: LIMIT_MB (default 500), KEEP_DAYS (default 7),
+SUWAYOMI_CONF, EXT_DIR, DRY_RUN=1 to only print what would go."""
+import base64, json, os, re, sys, time, urllib.request
+
+CONF = os.environ.get("SUWAYOMI_CONF", "/var/lib/suwayomi/data/server.conf")
+EXT_DIR = os.environ.get("EXT_DIR", "/var/lib/suwayomi/data/extensions")
+URL = os.environ.get("UPSTREAM", "http://127.0.0.1:4567") + "/api/graphql"
+LIMIT = float(os.environ.get("LIMIT_MB", "500")) * 1024 * 1024
+KEEP = float(os.environ.get("KEEP_DAYS", "7")) * 86400
+DRY = os.environ.get("DRY_RUN") == "1"
+
+
+def auth():
+    conf = open(CONF).read()
+    get = lambda k: (re.search(r'^server\.%s = "(.*?)"' % k, conf, re.M) or [None, ""])[1]
+    return "Basic " + base64.b64encode(("%s:%s" % (get("authUsername"), get("authPassword"))).encode()).decode()
+
+
+AUTH = auth()
+
+
+def gql(query, variables=None):
+    req = urllib.request.Request(URL, json.dumps({"query": query, "variables": variables or {}}).encode(),
+                                 {"Content-Type": "application/json", "Authorization": AUTH})
+    with urllib.request.urlopen(req, timeout=300) as r:
+        out = json.load(r)
+    if out.get("errors"):
+        raise RuntimeError(out["errors"])
+    return out["data"]
+
+
+def seconds(v):
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return 0
+    return v / 1000 if v > 1e11 else v  # milliseconds or seconds
+
+
+def main():
+    data = gql("{extensions(condition:{isInstalled:true}){nodes{pkgName name apkName}}"
+               " sources{nodes{id extension{pkgName}}}"
+               " mangas{nodes{sourceId lastFetchedAt chaptersLastFetchedAt}}}")
+    exts = data["extensions"]["nodes"]
+    owner = {s["id"]: (s.get("extension") or {}).get("pkgName") for s in data["sources"]["nodes"]}
+    last = {}
+    for m in data["mangas"]["nodes"]:
+        pkg = owner.get(m["sourceId"])
+        if pkg:
+            last[pkg] = max(last.get(pkg, 0), seconds(m.get("lastFetchedAt")), seconds(m.get("chaptersLastFetchedAt")))
+    size = {}
+    for e in exts:
+        jar = os.path.join(EXT_DIR, (e.get("apkName") or "").replace(".apk", ".jar"))
+        size[e["pkgName"]] = os.path.getsize(jar) if os.path.isfile(jar) else 0
+    total = sum(size.values())
+    print("%d extensions installed, %.1f MB of %.0f MB" % (len(exts), total / 1048576, LIMIT / 1048576), flush=True)
+    if total <= LIMIT:
+        return 0
+    now = time.time()
+    order = sorted(exts, key=lambda e: last.get(e["pkgName"], 0))
+    removed = 0
+    for e in order:
+        if total <= LIMIT * 0.8:
+            break
+        pkg = e["pkgName"]
+        if now - last.get(pkg, 0) < KEEP:
+            continue
+        print("%s %s (%.1f MB, last used %s)" % ("would remove" if DRY else "removing", e["name"], size[pkg] / 1048576,
+              time.strftime("%Y-%m-%d", time.localtime(last[pkg])) if last.get(pkg) else "never"), flush=True)
+        if not DRY:
+            gql("mutation($p:String!){updateExtension(input:{id:$p,patch:{uninstall:true}}){extension{pkgName}}}", {"p": pkg})
+        total -= size[pkg]
+        removed += 1
+    print("done: %d removed, %.1f MB now" % (removed, total / 1048576), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

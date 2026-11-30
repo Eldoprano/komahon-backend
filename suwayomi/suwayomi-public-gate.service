@@ -1,0 +1,21 @@
+[Unit]
+Description=Public gate in front of the shared Suwayomi server (KomaHon)
+After=suwayomi.service
+
+[Service]
+User=suwayomi
+Group=suwayomi
+Environment=SUWAYOMI_CONF=/var/lib/suwayomi/data/server.conf
+Environment=UPSTREAM=http://127.0.0.1:4567
+Environment=LISTEN_PORT=4569
+ExecStart=/usr/local/bin/suwayomi-public-gate
+Restart=on-failure
+RestartSec=5
+MemoryMax=150M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

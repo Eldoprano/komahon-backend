@@ -1,0 +1,121 @@
+#!/usr/bin/python3 -I
+"""Push a notification (ntfy) when the server is busier than usual, so you
+know when it is time to look at scaling up. Run every 5 minutes by
+usage-alert.timer. Checks:
+  cpu      CPU busy over the last run interval above CPU_PCT (default 85)
+  memory   available memory below MEM_MB (default 150)
+  traffic  average outgoing traffic above NET_MBPS megabits/s over the
+           interval (default 40), or today's outgoing traffic above DAY_GB
+           (default 20)
+  disk     root file system above DISK_PCT full (default 90)
+Each kind alerts at most once every COOLDOWN_H hours (default 3), and once
+more when it is back to normal.
+
+Environment (from /etc/komahon/usage-alert.env): NTFY_TOPIC (required),
+NTFY_URL (default https://ntfy.sh), IFACE (default: the default route's),
+the thresholds above, STATE (default /var/lib/komahon-usage-alert/state.json)."""
+import json, os, shutil, socket, sys, time, urllib.request
+
+E = os.environ.get
+STATE = E("STATE", "/var/lib/komahon-usage-alert/state.json")
+COOLDOWN = float(E("COOLDOWN_H", "3")) * 3600
+
+
+def iface():
+    if E("IFACE"):
+        return E("IFACE")
+    with open("/proc/net/route") as f:
+        for line in f.readlines()[1:]:
+            p = line.split()
+            if p[1] == "00000000":
+                return p[0]
+    return "eth0"
+
+
+def cpu_times():
+    with open("/proc/stat") as f:
+        v = [int(x) for x in f.readline().split()[1:]]
+    idle = v[3] + (v[4] if len(v) > 4 else 0)
+    return sum(v), idle
+
+
+def tx_bytes(dev):
+    with open("/proc/net/dev") as f:
+        for line in f:
+            if line.strip().startswith(dev + ":"):
+                return int(line.split(":", 1)[1].split()[8])
+    return 0
+
+
+def mem_available_mb():
+    with open("/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) / 1024
+    return 0
+
+
+def notify(title, body, tags):
+    topic = E("NTFY_TOPIC")
+    if not topic:
+        print("no NTFY_TOPIC; would send:", title, body, flush=True)
+        return
+    req = urllib.request.Request("%s/%s" % (E("NTFY_URL", "https://ntfy.sh").rstrip("/"), topic), body.encode(),
+                                 {"Title": title, "Tags": tags, "Priority": "4"})
+    try:
+        urllib.request.urlopen(req, timeout=20).read()
+    except Exception as e:
+        print("ntfy failed:", e, flush=True)
+
+
+def main():
+    try:
+        state = json.load(open(STATE))
+    except (OSError, ValueError):
+        state = {}
+    now, dev = time.time(), iface()
+    total, idle = cpu_times()
+    tx = tx_bytes(dev)
+    day = time.strftime("%Y-%m-%d")
+    readings = {}
+    prev = state.get("prev")
+    if prev and now > prev["t"]:
+        dt = now - prev["t"]
+        busy = 100 * (1 - (idle - prev["idle"]) / max(1, total - prev["total"]))
+        mbps = max(0, tx - prev["tx"]) * 8 / dt / 1e6
+        readings["cpu"] = (busy > float(E("CPU_PCT", "85")), "CPU %.0f%% busy over the last %d min" % (busy, dt / 60))
+        readings["traffic"] = (mbps > float(E("NET_MBPS", "40")), "sending %.1f Mbit/s on average" % mbps)
+        if state.get("day") == day:
+            state["day_tx"] = state.get("day_tx", 0) + max(0, tx - prev["tx"])
+        else:
+            state["day"], state["day_tx"] = day, max(0, tx - prev["tx"])
+    gb = state.get("day_tx", 0) / 1e9
+    readings["daily"] = (gb > float(E("DAY_GB", "20")), "%.1f GB sent today" % gb)
+    mem = mem_available_mb()
+    readings["memory"] = (mem < float(E("MEM_MB", "150")), "%.0f MB memory available" % mem)
+    du = shutil.disk_usage("/")
+    pct = 100 * du.used / du.total
+    readings["disk"] = (pct > float(E("DISK_PCT", "90")), "disk %.0f%% full" % pct)
+
+    alerts = state.setdefault("alerts", {})
+    host = socket.gethostname()
+    for kind, (high, text) in readings.items():
+        was = alerts.get(kind)
+        if high and (not was or now - was > COOLDOWN):
+            notify("%s is busy: %s" % (host, kind), text + ". Many readers at once? Time to check whether the server needs to grow.", "warning")
+            alerts[kind] = now
+        elif not high and was:
+            notify("%s: %s back to normal" % (host, kind), text + ".", "white_check_mark")
+            alerts.pop(kind)
+        print("%-8s %s %s" % (kind, "HIGH" if high else "ok  ", text), flush=True)
+    state["prev"] = {"t": now, "total": total, "idle": idle, "tx": tx}
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f)
+    os.replace(tmp, STATE)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -5,19 +5,17 @@
 # KomaHon backend
 
 Server-side pieces for [KomaHon](https://github.com/Eldoprano/KomaHon), the
-Mihon-style manga app for KOReader. Everything here is optional: the app
-works offline with its bundled sources. Each part is independent.
+Mihon-style manga app for KOReader. The app uses a public KomaHon server
+built from these parts by default; this repository is for running your own.
+Each part is independent.
 
 | folder | what | runs as |
 |---|---|---|
 | `logs/` | *Send logs* endpoint: devices upload a redacted crash log, get a short code (`KH-7Q4M`); only the server owner can read it | PocketBase JS hooks + migration |
 | `login/` | Phone login relay for the app's trackers (AniList, MyAnimeList, Shikimori, Bangumi, Kitsu, MangaUpdates): the e-reader shows a QR code, the user logs in on the phone, the e-reader picks up the token | PocketBase JS hooks (no migration) |
 | `backup/` | Backup drop: the e-reader shows a QR code, the phone uploads a Mihon backup it encrypted in the browser, the e-reader downloads and restores it, the server deletes it | PocketBase JS hooks (no migration) |
-| `suwayomi/` | Suwayomi-Server units (any Mihon extension, for the app's Suwayomi bridge), AVIF→JPEG proxy for e-readers, a timer that updates installed extensions | systemd units, small scripts |
-
-The static *extension server* (Lua sources with update notices) is built from
-the plugin's own sources, so its builder stays in the app repository
-(`tools/build_extension_repo.py`, see `EXTENSION-SERVER.md` there).
+| `suwayomi/` | Suwayomi-Server, shared safely: a public gate that lets anyone read and install extensions but not change the server, AVIF→JPEG proxy for e-readers, timers that update installed extensions and keep them under a size limit | systemd units, small scripts |
+| `ops/` | A usage alert (ntfy) for when CPU, memory, traffic or disk use is high | systemd timer, small script |
 
 ## Your own server
 
@@ -261,19 +259,82 @@ Reference deployment: a Debian VPS with 2 GB RAM. The app's docs
 (`SYNC.md`, `SUWAYOMI.md`, `docs/EXTENSION-API.md`) describe the setup.
 
 - `suwayomi.service`: release tarball with bundled JRE in `/opt/suwayomi`,
-  data in `/var/lib/suwayomi/data`, `-Xmx384m`, listens on 127.0.0.1:4567
-  behind a reverse proxy with Basic auth.
+  data in `/var/lib/suwayomi/data`, `-Xmx384m`, listens on 127.0.0.1:4567.
+  Keep Suwayomi's own Basic auth on: only the gate and the timers below use
+  that login.
+- `suwayomi-public-gate` + `.service`: port 4569, the server's public front
+  door (point the reverse proxy here, not at 4567). Anyone can read without
+  a login; it allows the GraphQL reads the app uses, fetching from sources,
+  installing and updating extensions, and cover/page images. It refuses
+  everything that would change the server for everybody: settings,
+  extension repositories, uninstalling, backups, source preferences, the
+  web UI. Refused requests get 403 with a message the app shows. It also
+  caps the request rate per client and the number of requests Suwayomi
+  works on at once. Needs `python3-graphql-core` (Debian package, 2.x).
+  Checks: `uv run --with graphql-core==2.3.2 python3 suwayomi/test_public_gate.py`.
 - `suwayomi-jpeg-proxy` + `.service`: port 4568, mount it at `/jpeg/` on the
-  same host (Caddy `handle_path /jpeg/*`); turns AVIF pages into JPEG.
+  same host (Caddy `handle_path /jpeg/*`); turns AVIF pages into JPEG. On a
+  shared server set `UPSTREAM=http://127.0.0.1:4569` (a drop-in) so it goes
+  through the gate too.
 - `suwayomi-update-extensions` + `.service`/`.timer`: every 6 h, updates
-  installed extensions; reads the Basic auth login from `server.conf`.
+  installed extensions to their newest version; reads the Basic auth login
+  from `server.conf`. An extension is installed the first time somebody
+  needs it, always at its newest version.
+- `suwayomi-trim-extensions` + `.service`/`.timer`: daily, keeps installed
+  extensions under `LIMIT_MB` (500). Over the limit, the least recently
+  used ones go first (used = a manga from it was opened or refreshed); one
+  used in the last `KEEP_DAYS` (7) days stays. `DRY_RUN=1` only prints.
+
+Caddy for a shared server:
+
+```caddy
+suwayomi.example.org {
+	encode gzip
+	handle_path /jpeg/* {
+		reverse_proxy 127.0.0.1:4568
+	}
+	handle {
+		reverse_proxy 127.0.0.1:4569
+	}
+}
+```
+
+The web UI is not reachable from outside then; use it through SSH:
+`ssh -L 4567:127.0.0.1:4567 your-server`, then open http://localhost:4567.
 
 ```sh
-sudo install -m 755 suwayomi/suwayomi-jpeg-proxy suwayomi/suwayomi-update-extensions /usr/local/bin/
+sudo apt install python3-graphql-core
+sudo install -m 755 suwayomi/suwayomi-public-gate suwayomi/suwayomi-jpeg-proxy suwayomi/suwayomi-update-extensions suwayomi/suwayomi-trim-extensions /usr/local/bin/
 sudo install -m 644 suwayomi/*.service suwayomi/*.timer /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now suwayomi suwayomi-jpeg-proxy suwayomi-update-extensions.timer
+sudo systemctl enable --now suwayomi suwayomi-public-gate suwayomi-jpeg-proxy suwayomi-update-extensions.timer suwayomi-trim-extensions.timer
 ```
+
+## ops/: usage alert
+
+`usage-alert` runs every 5 minutes (`usage-alert.timer`) and sends an ntfy
+notification when CPU is more than 85% busy, less than 150 MB of memory is
+free, outgoing traffic averages over 40 Mbit/s or passes 20 GB in a day, or
+the disk is over 90% full; once more when it is back to normal, and at most
+every 3 hours per kind. Thresholds and the ntfy topic go in
+`/etc/komahon/usage-alert.env` (see `usage-alert.env.example`, mode 600).
+
+```sh
+sudo install -m 755 ops/usage-alert /usr/local/bin/komahon-usage-alert
+sudo install -m 644 ops/usage-alert.service ops/usage-alert.timer /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now usage-alert.timer
+```
+
+### How much one server handles
+
+Measured on the reference VPS (1 vCPU, 2 GB RAM): one chapter is about
+6 MB and under 1 second of server CPU (Suwayomi plus the gate), so the CPU
+alone allows a couple of thousand chapters an hour, on the order of 150
+people reading at the same moment. Long before that, traffic and the
+manga sites themselves set the limit: every chapter passes through the
+server twice (in from the site, out to the reader), and many readers on
+one server all reach the sites from one address, which some sites slow
+down or block.
 
 History: `login/` and `backup/` added 2026-11-29; `logs/` started in the author's website backend (2026-11-29);
 `suwayomi/` moved here from the app repository's `tools/suwayomi-vps/`.

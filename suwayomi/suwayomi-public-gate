@@ -1,0 +1,262 @@
+#!/usr/bin/python3 -I
+"""Public front door of a shared Suwayomi server for KomaHon.
+
+Anyone may read through it without a login; nobody may change the server for
+everybody else. Suwayomi itself keeps its Basic auth login: the gate adds it
+to the requests it lets through, so the server never sees a request the gate
+did not check.
+
+Let through:
+  POST /api/graphql  queries the app reads with (see QUERIES) and the
+                     mutations in MUTATIONS, with their inputs checked:
+                     installing or updating an extension, but never
+                     uninstalling; no settings, repositories, backups or
+                     source preferences.
+  GET  /api/v1/...   cover, page and icon images (IMAGE_PATH).
+Everything else gets 403 (GraphQL) or 404 (other paths), with a GraphQL-style
+error body the app shows as is.
+
+Also: a body size cap, a per-client request rate limit and a cap on
+concurrent requests to Suwayomi, so one client cannot starve the rest.
+
+Settings come from the environment (see suwayomi-public-gate.service):
+SUWAYOMI_CONF (server.conf, for the login), UPSTREAM, LISTEN_PORT.
+Needs python3-graphql-core (Debian package)."""
+import base64, http.server, json, os, re, socketserver, sys, threading, time, urllib.error, urllib.request
+
+from graphql.language import ast
+from graphql.language.parser import parse
+
+UPSTREAM = os.environ.get("UPSTREAM", "http://127.0.0.1:4567")
+LISTEN = ("127.0.0.1", int(os.environ.get("LISTEN_PORT", "4569")))
+CONF = os.environ.get("SUWAYOMI_CONF", "/var/lib/suwayomi/data/server.conf")
+MAX_BODY = 256 * 1024
+MAX_UPSTREAM = int(os.environ.get("MAX_UPSTREAM", "12"))
+UPSTREAM_WAIT = 30          # seconds a request may wait for a free slot
+TIMEOUT = 120               # seconds for Suwayomi to answer (slow sources)
+
+# Read-only top-level query fields the app uses. "settings" may only ask for
+# the extension repositories.
+QUERIES = {"aboutServer", "sources", "source", "extensions", "extension", "manga", "mangas",
+           "chapters", "chapter", "categories", "trackers", "extensionStores", "restoreStatus",
+           "settings", "__typename"}
+SETTINGS_FIELDS = {"extensionRepos", "__typename"}
+
+# Mutation -> allowed keys of input.patch (None: no patch to check).
+MUTATIONS = {
+    "fetchSourceManga": None, "fetchExtensions": None, "fetchChapterPages": None,
+    "fetchChapters": None, "fetchManga": None, "fetchMangaAndChapters": None,
+    "updateExtension": {"install", "update"},
+    "updateManga": {"inLibrary"},
+    "updateChapters": {"isRead", "lastPageRead", "isBookmarked"},
+}
+
+IMAGE_PATH = re.compile(
+    r"^/api/v1/(manga/\d+/thumbnail|manga/\d+/chapter/\d+/page/\d+"
+    r"|extension/icon/[A-Za-z0-9._-]+|source/-?\d+/icon)(\?[A-Za-z0-9=&._%-]*)?$")
+
+# Requests per second and burst, per client address.
+RATES = {"graphql": (8.0, 40.0), "image": (25.0, 150.0)}
+
+
+class Refused(Exception):
+    pass
+
+
+def value_of(node, variables):
+    """Plain Python value of a GraphQL argument, with variables filled in."""
+    if isinstance(node, ast.Variable):
+        return variables.get(node.name.value)
+    if isinstance(node, ast.ObjectValue):
+        return {f.name.value: value_of(f.value, variables) for f in node.fields}
+    if isinstance(node, ast.ListValue):
+        return [value_of(v, variables) for v in node.values]
+    if isinstance(node, ast.BooleanValue):
+        return bool(node.value)
+    if node is None or isinstance(node, getattr(ast, "NullValue", ())):
+        return None
+    return getattr(node, "value", None)
+
+
+def check(query, variables):
+    """Raise Refused unless every operation in the document is allowed."""
+    if not isinstance(query, str) or not query.strip():
+        raise Refused("Empty request.")
+    if variables is None:
+        variables = {}
+    if not isinstance(variables, dict):
+        raise Refused("Bad variables.")
+    try:
+        doc = parse(query)
+    except Exception:
+        raise Refused("The request could not be read.")
+    ops = [d for d in doc.definitions if isinstance(d, ast.OperationDefinition)]
+    if not ops:
+        raise Refused("No operation in the request.")
+    for op in ops:
+        kind = getattr(op.operation, "value", op.operation)  # str in graphql-core 2, enum in 3
+        for sel in op.selection_set.selections:
+            # A fragment at the top could hide any field: not allowed there.
+            if not isinstance(sel, ast.Field):
+                raise Refused("Fragments are not allowed at the top of a request.")
+            name = sel.name.value
+            if kind == "query":
+                if name not in QUERIES:
+                    raise Refused("Reading %s is not allowed on this server." % name)
+                if name == "settings":
+                    for sub in (sel.selection_set.selections if sel.selection_set else []):
+                        if not isinstance(sub, ast.Field) or sub.name.value not in SETTINGS_FIELDS:
+                            raise Refused("Only the extension repositories can be read from the settings.")
+            elif kind == "mutation":
+                if name not in MUTATIONS:
+                    raise Refused("This server is shared, so %s is not allowed here." % name)
+                allowed = MUTATIONS[name]
+                if allowed is None:
+                    continue
+                args = {a.name.value: value_of(a.value, variables) for a in (sel.arguments or [])}
+                patch = (args.get("input") or {}).get("patch") if isinstance(args.get("input"), dict) else None
+                if not isinstance(patch, dict) or not patch:
+                    raise Refused("%s needs a patch." % name)
+                for key, val in patch.items():
+                    if key not in allowed:
+                        raise Refused("This server is shared, so %s with %s is not allowed here." % (name, key))
+                    if name == "updateExtension" and val is not True:
+                        raise Refused("Extensions can only be installed or updated here.")
+            else:
+                raise Refused("Only queries and mutations are allowed.")
+
+
+def server_auth():
+    try:
+        conf = open(CONF).read()
+    except OSError:
+        return None
+    def get(key):
+        m = re.search(r'^server\.%s = "(.*?)"' % key, conf, re.M)
+        return m.group(1) if m else ""
+    if not re.search(r"^server\.authMode = BASIC_AUTH", conf, re.M):
+        return None
+    return "Basic " + base64.b64encode(("%s:%s" % (get("authUsername"), get("authPassword"))).encode()).decode()
+
+
+AUTH = server_auth()
+SLOTS = threading.BoundedSemaphore(MAX_UPSTREAM)
+BUCKETS, BUCKETS_LOCK = {}, threading.Lock()
+
+
+def allow(client, kind):
+    rate, burst = RATES[kind]
+    now = time.monotonic()
+    with BUCKETS_LOCK:
+        if len(BUCKETS) > 20000:
+            BUCKETS.clear()
+        tokens, last = BUCKETS.get((client, kind), (burst, now))
+        tokens = min(burst, tokens + (now - last) * rate)
+        if tokens < 1:
+            BUCKETS[(client, kind)] = (tokens, now)
+            return False
+        BUCKETS[(client, kind)] = (tokens - 1, now)
+        return True
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "komahon-gate/1"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass  # no per-request log: it would hold every reader's address
+
+    def client(self):
+        # Caddy sets X-Forwarded-For to the real client; only Caddy reaches us.
+        fwd = self.headers.get("X-Forwarded-For", "")
+        return fwd.split(",")[0].strip() or self.client_address[0]
+
+    def reply(self, code, body, ctype="application/json"):
+        if isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def refuse(self, code, message):
+        self.reply(code, json.dumps({"errors": [{"message": message}]}))
+
+    def forward(self, method, path, body=None, ctype=None):
+        if not SLOTS.acquire(timeout=UPSTREAM_WAIT):
+            return self.refuse(503, "The server is busy. Try again in a minute.")
+        try:
+            req = urllib.request.Request(UPSTREAM + path, data=body, method=method)
+            if AUTH:
+                req.add_header("Authorization", AUTH)
+            if ctype:
+                req.add_header("Content-Type", ctype)
+            req.add_header("Accept-Encoding", "identity")
+            try:
+                resp = urllib.request.urlopen(req, timeout=TIMEOUT)
+            except urllib.error.HTTPError as e:
+                resp = e
+            data = resp.read()
+            self.send_response(resp.status if hasattr(resp, "status") else resp.code)
+            for h in ("Content-Type", "Cache-Control", "Last-Modified", "ETag"):
+                if resp.headers.get(h):
+                    self.send_header(h, resp.headers.get(h))
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except Exception as e:
+            self.refuse(502, "The manga server did not answer (%s)." % type(e).__name__)
+        finally:
+            SLOTS.release()
+
+    def do_GET(self):
+        if not IMAGE_PATH.match(self.path):
+            return self.refuse(404, "Not found.")
+        if not allow(self.client(), "image"):
+            return self.refuse(429, "Too many requests. Slow down a little.")
+        self.forward("GET", self.path)
+
+    def do_POST(self):
+        if self.path.split("?")[0] != "/api/graphql":
+            return self.refuse(404, "Not found.")
+        if not allow(self.client(), "graphql"):
+            return self.refuse(429, "Too many requests. Slow down a little.")
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            return self.refuse(403, "This server is shared, so uploads are not allowed here.")
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            length = -1
+        if length <= 0 or length > MAX_BODY:
+            return self.refuse(413, "Request too large.")
+        body = self.rfile.read(length)
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            return self.refuse(400, "The request could not be read.")
+        try:
+            for item in (payload if isinstance(payload, list) else [payload]):
+                if not isinstance(item, dict):
+                    raise Refused("The request could not be read.")
+                check(item.get("query"), item.get("variables"))
+        except Refused as r:
+            return self.refuse(403, str(r))
+        self.forward("POST", "/api/graphql", body, "application/json")
+
+    def do_PUT(self):
+        self.refuse(405, "Not allowed.")
+    do_DELETE = do_PATCH = do_PUT
+
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    request_queue_size = 64
+
+
+if __name__ == "__main__":
+    if AUTH is None:
+        print("warning: no Basic auth in %s; requests go to Suwayomi without a login" % CONF, flush=True)
+    print("komahon gate on %s:%d -> %s" % (LISTEN[0], LISTEN[1], UPSTREAM), flush=True)
+    Server(LISTEN, Handler).serve_forever()

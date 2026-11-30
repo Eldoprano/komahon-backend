@@ -6,7 +6,7 @@ client's Authorization header is passed through, so Suwayomi still checks
 the login. Anything that is not AVIF is returned unchanged."""
 import http.server, os, subprocess, sys, tempfile, time, urllib.error, urllib.request
 
-UPSTREAM = "http://127.0.0.1:4567"
+UPSTREAM = os.environ.get("UPSTREAM", "http://127.0.0.1:4567")  # the public gate on a shared server
 LISTEN = ("127.0.0.1", 4568)
 MAX_BYTES = 32 * 1024 * 1024
 QUALITY = "82"
@@ -36,7 +36,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not path.startswith("/api/v1/") or ".." in path or "\\" in path:
             return self.fail(404, "not an image path")
         req = urllib.request.Request(UPSTREAM + path)
-        for h in ("Authorization", "Cookie"):
+        for h in ("Authorization", "Cookie", "X-Forwarded-For"):
             if self.headers.get(h):
                 req.add_header(h, self.headers[h])
         t0 = time.time()

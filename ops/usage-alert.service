@@ -1,0 +1,7 @@
+[Unit]
+Description=Notify (ntfy) when CPU, memory, traffic or disk use is high
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/komahon/usage-alert.env
+ExecStart=/usr/local/bin/komahon-usage-alert
