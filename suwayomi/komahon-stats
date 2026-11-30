@@ -1,0 +1,79 @@
+#!/usr/bin/python3 -I
+"""How the shared server is used, from the gate's anonymous daily counts:
+readers per day, chapters opened, image traffic, and which sources and
+extensions are used. Usage: komahon-stats [days, default 7]
+
+Environment: STATS_DIR (default /var/lib/komahon-gate), SUWAYOMI_CONF,
+UPSTREAM (to turn ids into names)."""
+import base64, collections, glob, json, os, re, sys, urllib.request
+
+STATS_DIR = os.environ.get("STATS_DIR", "/var/lib/komahon-gate")
+CONF = os.environ.get("SUWAYOMI_CONF", "/var/lib/suwayomi/data/server.conf")
+URL = os.environ.get("UPSTREAM", "http://127.0.0.1:4567") + "/api/graphql"
+
+
+def gql(query, variables=None):
+    headers = {"Content-Type": "application/json"}
+    try:
+        conf = open(CONF).read()
+        get = lambda k: (re.search(r'^server\.%s = "(.*?)"' % k, conf, re.M) or [None, ""])[1]
+        headers["Authorization"] = "Basic " + base64.b64encode(("%s:%s" % (get("authUsername"), get("authPassword"))).encode()).decode()
+    except OSError:
+        pass
+    req = urllib.request.Request(URL, json.dumps({"query": query, "variables": variables or {}}).encode(), headers)
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return json.load(r).get("data") or {}
+
+
+def main():
+    days = int(sys.argv[1]) if len(sys.argv) > 1 else 7
+    files = sorted(glob.glob(os.path.join(STATS_DIR, "????-??-??.json")))[-days:]
+    if not files:
+        print("No counts yet in", STATS_DIR)
+        return 0
+    data = [json.load(open(f)) for f in files]
+    try:
+        src = {s["id"]: s["displayName"] for s in gql("{sources{nodes{id displayName}}}")["sources"]["nodes"]}
+        ext = {e["pkgName"]: e["name"] for e in gql("{extensions{nodes{pkgName name}}}")["extensions"]["nodes"]}
+    except Exception as e:
+        print("(names not available: %s)" % e)
+        src, ext = {}, {}
+    chapter_ids = set()
+    for d in data:
+        chapter_ids.update(d.get("chapters", {}))
+    chapter_src = {}
+    ids = [int(i) for i in chapter_ids if str(i).lstrip("-").isdigit()]
+    for i in range(0, len(ids), 200):
+        try:
+            nodes = gql("query($ids:[Int!]){chapters(filter:{id:{in:$ids}}){nodes{id manga{source{displayName}}}}}",
+                        {"ids": ids[i:i + 200]})["chapters"]["nodes"]
+        except Exception:
+            break
+        for n in nodes:
+            chapter_src[str(n["id"])] = ((n.get("manga") or {}).get("source") or {}).get("displayName", "?")
+
+    print("%-10s %8s %9s %9s %9s" % ("day", "readers", "chapters", "images", "traffic"))
+    read, browse, inst = collections.Counter(), collections.Counter(), collections.Counter()
+    for d in data:
+        ch = d.get("chapters", {})
+        print("%-10s %8d %9d %9d %8.2fG" % (d["day"], d.get("clients", 0), sum(ch.values()), d.get("images", 0),
+                                            d.get("image_bytes", 0) / 1e9))
+        for cid, n in ch.items():
+            read[chapter_src.get(cid, "?")] += n
+        for sid, n in d.get("sources", {}).items():
+            browse[src.get(sid, sid)] += n
+        for pkg, n in d.get("installs", {}).items():
+            inst[ext.get(pkg, pkg)] += n
+    for title, counter in (("Chapters opened, by source", read), ("Browsing and searching, by source", browse),
+                           ("Extensions installed", inst)):
+        print("\n" + title)
+        for name, n in counter.most_common(15):
+            print("  %6d  %s" % (n, name))
+        if not counter:
+            print("  (none)")
+    print("\nReaders are counted per day; the same person on two days counts twice.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

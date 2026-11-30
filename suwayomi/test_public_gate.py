@@ -7,7 +7,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 conf = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False)
 conf.write('server.authMode = BASIC_AUTH\nserver.authUsername = "u"\nserver.authPassword = "p"\n')
 conf.close()
-os.environ.update(SUWAYOMI_CONF=conf.name, UPSTREAM="http://127.0.0.1:47567", LISTEN_PORT="47569")
+STATS = tempfile.mkdtemp()
+os.environ.update(SUWAYOMI_CONF=conf.name, UPSTREAM="http://127.0.0.1:47567", LISTEN_PORT="47569", STATS_DIR=STATS)
 loader = importlib.machinery.SourceFileLoader("gate", os.path.join(HERE, "suwayomi-public-gate"))
 spec = importlib.util.spec_from_loader("gate", loader)
 gate = importlib.util.module_from_spec(spec)
@@ -118,5 +119,23 @@ for path in ("/", "/api/v1/settings", "/api/v1/backup/export/file", "/api/v1/man
 gate.RATES["image"] = (0.0, 3.0)
 codes = [call("GET", "/api/v1/manga/1/thumbnail")[0] for _ in range(5)]
 ok(codes[:3] == [200, 200, 200] and codes[3:] == [429, 429], "rate limit per client")
+
+# Anonymous counts.
+call("POST", "/api/graphql", json.dumps({"query": 'mutation($s:LongString!){fetchSourceManga(input:{source:$s,type:POPULAR,page:1}){mangas{id}}}',
+                                         "variables": {"s": "77"}}).encode())
+call("POST", "/api/graphql", json.dumps({"query": 'mutation{updateExtension(input:{id:"eu.kanade.x",patch:{install:true}}){extension{name}}}'}).encode())
+call("POST", "/api/graphql", json.dumps({"query": "mutation{fetchChapterPages(input:{chapterId:42}){pages}}"}).encode())
+with gate.STATS.lock:
+    gate.STATS.flush_locked()
+files = os.listdir(STATS)
+ok(len(files) == 1, "one file per day")
+d = json.load(open(os.path.join(STATS, files[0])))
+ok(d["clients"] == 1, "one client (all from 127.0.0.1)")
+ok(d["sources"] == {"77": 1} and d["installs"] == {"eu.kanade.x": 1} and d["chapters"] == {"42": 1}, "source, install, chapter counted")
+ok(d["images"] >= 3 and d["ops"].get("sources") == 1, "images and operations counted")
+raw = open(os.path.join(STATS, files[0])).read()
+ok("127.0.0.1" not in raw, "no address stored")
+gate.STATS.reset(gate.STATS.day)  # a restart on the same day keeps the counts
+ok(gate.STATS.clients_before == 1 and gate.STATS.c["chapters"]["42"] == 1, "counts survive a restart")
 
 print("public gate checks passed: %d" % n)

@@ -8,6 +8,8 @@ Group=suwayomi
 Environment=SUWAYOMI_CONF=/var/lib/suwayomi/data/server.conf
 Environment=UPSTREAM=http://127.0.0.1:4567
 Environment=LISTEN_PORT=4569
+Environment=STATS_DIR=/var/lib/komahon-gate
+StateDirectory=komahon-gate
 ExecStart=/usr/local/bin/suwayomi-public-gate
 Restart=on-failure
 RestartSec=5

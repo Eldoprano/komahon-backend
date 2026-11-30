@@ -269,8 +269,12 @@ Reference deployment: a Debian VPS with 2 GB RAM. The app's docs
   everything that would change the server for everybody: settings,
   extension repositories, uninstalling, backups, source preferences, the
   web UI. Refused requests get 403 with a message the app shows. It also
-  caps the request rate per client and the number of requests Suwayomi
-  works on at once. Needs `python3-graphql-core` (Debian package, 2.x).
+  caps the request rate per client (generous, for the burst of installs a
+  new user makes) and the number of requests Suwayomi works on at once.
+  With `STATS_DIR` set it keeps anonymous daily counts: different clients
+  (a hash with a salt that lives only in memory and changes daily; no
+  address is stored), chapters opened, sources browsed, extensions
+  installed, image traffic. `komahon-stats [days]` prints them by source. Needs `python3-graphql-core` (Debian package, 2.x).
   Checks: `uv run --with graphql-core==2.3.2 python3 suwayomi/test_public_gate.py`.
 - `suwayomi-jpeg-proxy` + `.service`: port 4568, mount it at `/jpeg/` on the
   same host (Caddy `handle_path /jpeg/*`); turns AVIF pages into JPEG. On a
@@ -304,7 +308,7 @@ The web UI is not reachable from outside then; use it through SSH:
 
 ```sh
 sudo apt install python3-graphql-core
-sudo install -m 755 suwayomi/suwayomi-public-gate suwayomi/suwayomi-jpeg-proxy suwayomi/suwayomi-update-extensions suwayomi/suwayomi-trim-extensions /usr/local/bin/
+sudo install -m 755 suwayomi/suwayomi-public-gate suwayomi/komahon-stats suwayomi/suwayomi-jpeg-proxy suwayomi/suwayomi-update-extensions suwayomi/suwayomi-trim-extensions /usr/local/bin/
 sudo install -m 644 suwayomi/*.service suwayomi/*.timer /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now suwayomi suwayomi-public-gate suwayomi-jpeg-proxy suwayomi-update-extensions.timer suwayomi-trim-extensions.timer
