@@ -3,6 +3,7 @@ Description=Public gate in front of the shared Suwayomi server (KomaHon)
 After=suwayomi.service
 
 [Service]
+EnvironmentFile=-/etc/komahon/home-cache.env
 User=suwayomi
 Group=suwayomi
 Environment=SUWAYOMI_CONF=/var/lib/suwayomi/data/server.conf

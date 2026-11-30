@@ -326,6 +326,63 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now suwayomi suwayomi-public-gate suwayomi-jpeg-proxy suwayomi-update-extensions.timer suwayomi-trim-extensions.timer
 ```
 
+## homecache/: optional image cache at home
+
+A spare machine at home (an old laptop) can keep page images for the gate,
+so pages read before are not fetched from the manga site again. It is
+never required: when the machine is off, asleep or gone, the gate works as
+before and loses at most one ~1 s timeout a minute.
+
+- `komahon-home-cache` + `.service`: GET/HEAD/PUT `/<key>` on 127.0.0.1:4570
+  with a shared token. A key is the sha256 of `<source id>\n<original image
+  url>`, so keys survive a reset of Suwayomi's database. Files go to
+  `/home/komahon-home-cache`; beyond `KOMAHON_HOME_CACHE_MAX_GB` (20) the
+  least recently used go first. Stdlib Python.
+- `komahon-home-cache-tunnel.service`: a reverse SSH tunnel from the home
+  machine, so the server reaches the cache on its own 127.0.0.1:4570 and the
+  home machine needs no open port. Restarts forever.
+- `suwayomi/home_cache_client.py`, imported by the gate: `get(key)` returns
+  the bytes or None; on a miss the gate fetches from Suwayomi as before and
+  calls `put_async(key, data)`, so a miss never crosses the home upload
+  twice. A lookup takes two round trips, so the client keeps the cache's key
+  list (8 bytes a key, reloaded every 30 minutes) and asks only for keys the
+  cache has: a miss costs nothing. After a failure it does not ask for 60 s.
+
+On the home machine (Debian), with the token and
+`KOMAHON_HOME_CACHE_TUNNEL_TARGET=root@suwayomi.example.org` filled in:
+
+```sh
+sudo useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin komahon-cache
+sudo install -d -m 700 -o komahon-cache -g komahon-cache /home/komahon-home-cache
+sudo install -d /etc/komahon
+sudo install -m 600 homecache/home-cache.example.env /etc/komahon/home-cache.env   # token: openssl rand -hex 32
+sudo install -m 755 homecache/komahon-home-cache /usr/local/bin/
+sudo install -m 644 homecache/*.service /etc/systemd/system/
+sudo ssh-keygen -t ed25519 -N '' -C komahon-home-cache-tunnel -f /etc/komahon/home-cache-tunnel-key
+sudo chown komahon-cache: /etc/komahon/home-cache-tunnel-key /etc/komahon/home-cache-tunnel-key.pub
+ssh-keyscan -t ed25519 suwayomi.example.org | sudo tee /etc/komahon/home-cache-known-hosts   # check the fingerprint
+sudo systemctl daemon-reload && sudo systemctl enable --now komahon-home-cache komahon-home-cache-tunnel
+```
+
+On the server, the tunnel's key goes in `/root/.ssh/authorized_keys`,
+limited to this one forward:
+
+```
+restrict,port-forwarding,permitlisten="127.0.0.1:4570",permitopen="127.0.0.1:4570",command="/bin/false" ssh-ed25519 AAAA... komahon-home-cache-tunnel
+```
+
+and `/etc/komahon/home-cache.env` (mode 600) holds
+`KOMAHON_HOME_CACHE_URL=http://127.0.0.1:4570` and the same
+`KOMAHON_HOME_CACHE_TOKEN`. The gate reads it with
+`EnvironmentFile=-/etc/komahon/home-cache.env` and loads the client from
+`/usr/local/lib/komahon/`. An empty URL, or no file, turns the cache off.
+Another machine takes over by running the same two units with its own key.
+`ClientAliveInterval 30` in the server's sshd_config frees the port within
+a minute or two when a tunnel's machine disappears without closing it.
+
+Checks (they start their own cache in a temp folder):
+`python3 homecache/test_home_cache.py`.
+
 ## ops/: usage alert
 
 `usage-alert` runs every 5 minutes (`usage-alert.timer`) and sends an ntfy

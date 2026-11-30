@@ -1,0 +1,28 @@
+[Unit]
+Description=Optional image cache for a shared Suwayomi server (KomaHon)
+After=network.target
+
+[Service]
+User=komahon-cache
+Group=komahon-cache
+EnvironmentFile=/etc/komahon/home-cache.env
+ExecStart=/usr/local/bin/komahon-home-cache
+Restart=on-failure
+RestartSec=5
+MemoryMax=200M
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true
+ProtectSystem=strict
+# Only the cache folder is visible under /home. Change both lines together
+# with KOMAHON_HOME_CACHE_DIR when the cache lives elsewhere.
+ProtectHome=tmpfs
+BindPaths=/home/komahon-home-cache
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

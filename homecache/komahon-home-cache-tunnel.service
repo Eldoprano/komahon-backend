@@ -1,0 +1,28 @@
+[Unit]
+Description=Reverse SSH tunnel: the KomaHon server reaches the home image cache on its own 127.0.0.1
+After=network-online.target komahon-home-cache.service
+Wants=network-online.target
+# Never give up: the machine may be offline for days.
+StartLimitIntervalSec=0
+
+[Service]
+User=komahon-cache
+Group=komahon-cache
+EnvironmentFile=/etc/komahon/home-cache.env
+ExecStart=/usr/bin/ssh -N -T -F /dev/null \
+    -i /etc/komahon/home-cache-tunnel-key \
+    -o BatchMode=yes -o IdentitiesOnly=yes \
+    -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/komahon/home-cache-known-hosts \
+    -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+    -o ConnectTimeout=15 \
+    -R 127.0.0.1:${KOMAHON_HOME_CACHE_PORT}:127.0.0.1:${KOMAHON_HOME_CACHE_PORT} \
+    ${KOMAHON_HOME_CACHE_TUNNEL_TARGET}
+Restart=always
+RestartSec=15
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

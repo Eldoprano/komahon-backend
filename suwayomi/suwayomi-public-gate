@@ -33,6 +33,12 @@ import base64, collections, hashlib, http.server, json, os, re, secrets, sockets
 from graphql.language import ast
 from graphql.language.parser import parse
 
+sys.path.insert(0, "/usr/local/lib/komahon")  # home_cache_client.py: optional image cache at home
+try:
+    import home_cache_client as HOME_CACHE
+except ImportError:
+    HOME_CACHE = None
+
 UPSTREAM = os.environ.get("UPSTREAM", "http://127.0.0.1:4567")
 LISTEN = ("127.0.0.1", int(os.environ.get("LISTEN_PORT", "4569")))
 CONF = os.environ.get("SUWAYOMI_CONF", "/var/lib/suwayomi/data/server.conf")
@@ -301,6 +307,31 @@ class Pages:
                     if attempt:
                         raise
 
+    def cache_key(self, manga, chapter, index):
+        """Home cache key of one page image: its source and original address
+        (Suwayomi's ids change when its database is reset), or None."""
+        with self.lock:
+            for attempt in (0, 1):
+                try:
+                    if self.conn is None:
+                        self.conn = self.connect()
+                    with self.conn.cursor() as cur:
+                        cur.execute("SELECT m.source, COALESCE(NULLIF(p.image_url, ''), p.url) FROM suwayomi.page p"
+                                    " JOIN suwayomi.chapter c ON c.id = p.chapter"
+                                    " JOIN suwayomi.manga m ON m.id = c.manga"
+                                    " WHERE c.manga = %s AND c.source_order = %s AND p.index = %s",
+                                    (manga, chapter, index))
+                        row = cur.fetchone()
+                    return HOME_CACHE.key(row[0], row[1]) if row and row[1] else None
+                except Exception:
+                    try:
+                        self.conn and self.conn.close()
+                    except Exception:
+                        pass
+                    self.conn = None
+                    if attempt:
+                        return None
+
     def referer(self, source):
         source = str(source)
         if source not in self.referers:
@@ -343,6 +374,15 @@ def direct_url(url, image_url):
 
 
 PAGES = Pages()
+PAGE_IMAGE = re.compile(r"^/api/v1/manga/(\d+)/chapter/(\d+)/page/(\d+)(?:\?|$)")
+
+
+def home_cache_key(path):
+    """Cache key for a page image request, or None (not a page, cache off or down)."""
+    m = PAGE_IMAGE.match(path)
+    if not (m and HOME_CACHE and HOME_CACHE.available()):
+        return None
+    return PAGES.cache_key(*(int(g) for g in m.groups()))
 SLOTS = threading.BoundedSemaphore(MAX_UPSTREAM)
 BUCKETS, BUCKETS_LOCK = {}, threading.Lock()
 
@@ -386,7 +426,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def refuse(self, code, message):
         self.reply(code, json.dumps({"errors": [{"message": message}]}))
 
-    def forward(self, method, path, body=None, ctype=None):
+    def forward(self, method, path, body=None, ctype=None, cache_key=None):
         if not SLOTS.acquire(timeout=UPSTREAM_WAIT):
             return self.refuse(503, "The server is busy. Try again in a minute.")
         try:
@@ -401,6 +441,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except urllib.error.HTTPError as e:
                 resp = e
             data = resp.read()
+            if cache_key and getattr(resp, "status", 0) == 200 and data \
+                    and (resp.headers.get("Content-Type") or "").startswith("image/"):
+                HOME_CACHE.put_async(cache_key, data)
             self.send_response(resp.status if hasattr(resp, "status") else resp.code)
             for h in ("Content-Type", "Cache-Control", "Last-Modified", "ETag"):
                 if resp.headers.get(h):
@@ -440,7 +483,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.refuse(404, "Not found.")
         if not allow(self.client(), "image"):
             return self.refuse(429, "Too many requests. Slow down a little.")
-        sent = self.forward("GET", self.path)
+        key = home_cache_key(self.path)
+        data = HOME_CACHE.get(key) if key else None
+        if data is not None:
+            self.reply(200, data, HOME_CACHE.content_type(data))
+            return STATS.hit(self.client(), image_bytes=len(data))
+        sent = self.forward("GET", self.path, cache_key=key)
         STATS.hit(self.client(), image_bytes=sent or 0)
 
     def do_POST(self):

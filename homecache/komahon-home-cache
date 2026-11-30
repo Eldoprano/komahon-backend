@@ -1,0 +1,255 @@
+#!/usr/bin/python3 -I
+"""Optional, disposable image cache for a shared Suwayomi server (KomaHon).
+
+Runs on a spare machine at home. The gate on the server asks it for a page
+image first; on a miss the gate fetches from Suwayomi as before and then
+stores the bytes here in the background. So a miss never crosses the home
+upload twice, and losing this cache (machine off, asleep, replaced, files
+deleted) only costs the gate one short timeout a minute.
+
+  GET  /<key>   the stored bytes (200) or 404
+  HEAD /<key>   200 with Content-Length, or 404
+  PUT  /<key>   store the request body (204)
+  GET  /stats   counts as JSON
+  GET  /keys    sorted 8-byte prefixes of all stored keys
+<key> is 64 lowercase hex characters (the gate uses sha256 of
+"<source id>\\n<original image url>"). Every request needs
+"Authorization: Bearer <token>". Listens on 127.0.0.1 only; the server
+reaches it through a reverse SSH tunnel (komahon-home-cache-tunnel.service).
+
+Files live in <dir>/data/<first two hex>/<key>, written to <dir>/tmp and
+renamed into place. Beyond the size cap the least recently used files are
+deleted (recency is kept in the files' mtime, so it survives a restart).
+
+Settings come from the environment (see home-cache.example.env):
+KOMAHON_HOME_CACHE_TOKEN (required), KOMAHON_HOME_CACHE_MAX_GB (20),
+KOMAHON_HOME_CACHE_DIR, KOMAHON_HOME_CACHE_PORT (4570),
+KOMAHON_HOME_CACHE_MIN_FREE_GB (5: refuse to store when the disk has less
+free), KOMAHON_HOME_CACHE_MAX_ITEM_MB (25). Standard library only."""
+import collections, hmac, http.server, json, os, re, secrets, shutil, socketserver, sys, threading, time
+
+DIR = os.environ.get("KOMAHON_HOME_CACHE_DIR", "/home/komahon-home-cache")
+MAX_BYTES = int(float(os.environ.get("KOMAHON_HOME_CACHE_MAX_GB", "20")) * 1e9)
+MIN_FREE = int(float(os.environ.get("KOMAHON_HOME_CACHE_MIN_FREE_GB", "5")) * 1e9)
+MAX_ITEM = int(float(os.environ.get("KOMAHON_HOME_CACHE_MAX_ITEM_MB", "25")) * 1e6)
+PORT = int(os.environ.get("KOMAHON_HOME_CACHE_PORT", "4570"))
+TOKEN = os.environ.get("KOMAHON_HOME_CACHE_TOKEN", "").encode()
+KEY = re.compile(r"^/([0-9a-f]{64})$")
+TOUCH_EVERY = 600  # seconds: refresh a hit file's mtime at most this often
+
+DATA, TMP = os.path.join(DIR, "data"), os.path.join(DIR, "tmp")
+
+
+class Store:
+    """Index of the files on disk, oldest use first: key -> [size, last mtime set]."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.index = collections.OrderedDict()
+        self.total = 0
+        self.counts = collections.Counter()
+
+    def path(self, key):
+        return os.path.join(DATA, key[:2], key)
+
+    def load(self):
+        os.makedirs(DATA, exist_ok=True)
+        os.makedirs(TMP, exist_ok=True)
+        for name in os.listdir(TMP):  # half-written files from before a crash
+            try:
+                os.unlink(os.path.join(TMP, name))
+            except OSError:
+                pass
+        found, t0 = [], time.time()
+        for sub in os.scandir(DATA):
+            if not sub.is_dir():
+                continue
+            for f in os.scandir(sub.path):
+                if len(f.name) == 64 and f.name.startswith(sub.name):
+                    st = f.stat()
+                    found.append((st.st_mtime, f.name, st.st_size))
+                    if len(found) % 20000 == 0:
+                        print("scanning: %d files, %.0fs" % (len(found), time.time() - t0), flush=True)
+        found.sort()
+        for mtime, key, size in found:
+            self.index[key] = [size, mtime]
+            self.total += size
+        with self.lock:
+            self.evict_locked(0)
+        print("cache: %d files, %.2f GB of %.2f GB, in %s" % (
+            len(self.index), self.total / 1e9, MAX_BYTES / 1e9, DIR), flush=True)
+
+    def evict_locked(self, incoming):
+        while self.index and self.total + incoming > MAX_BYTES:
+            key, (size, _) = self.index.popitem(last=False)
+            self.total -= size
+            self.counts["evicted"] += 1
+            try:
+                os.unlink(self.path(key))
+            except OSError:
+                pass
+
+    def open(self, key):
+        """(file object, size) of a stored key, marked as just used; or None."""
+        with self.lock:
+            entry = self.index.get(key)
+            if entry is None:
+                self.counts["misses"] += 1
+                return None
+            try:
+                f = open(self.path(key), "rb")
+            except OSError:  # deleted by hand: forget it
+                self.total -= entry[0]
+                del self.index[key]
+                self.counts["misses"] += 1
+                return None
+            self.index.move_to_end(key)
+            self.counts["hits"] += 1
+            now = time.time()
+            if now - entry[1] > TOUCH_EVERY:
+                entry[1] = now
+                try:
+                    os.utime(f.fileno())
+                except OSError:
+                    pass
+            return f, entry[0]
+
+    def put(self, key, body):
+        tmp = os.path.join(TMP, "%s.%s" % (key, secrets.token_hex(4)))
+        with open(tmp, "wb") as f:
+            f.write(body)
+        final = self.path(key)
+        with self.lock:
+            old = self.index.pop(key, None)
+            if old:
+                self.total -= old[0]
+            self.evict_locked(len(body))
+            try:
+                os.makedirs(os.path.dirname(final), exist_ok=True)
+                os.replace(tmp, final)
+            except OSError:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            self.index[key] = [len(body), time.time()]
+            self.total += len(body)
+            self.counts["puts"] += 1
+
+    def prefixes(self):
+        """First 8 bytes of every stored key, sorted: lets the gate skip
+        the round trip for keys that are not here."""
+        with self.lock:
+            keys = [k[:16] for k in self.index]
+        return bytes.fromhex("".join(sorted(keys)))
+
+    def stats(self):
+        with self.lock:
+            d = dict(self.counts)
+            d.update(files=len(self.index), bytes=self.total, max_bytes=MAX_BYTES)
+            return d
+
+
+STORE = Store()
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "komahon-home-cache/1"
+    protocol_version = "HTTP/1.1"
+    timeout = 30
+
+    def log_message(self, fmt, *args):
+        pass  # no per-request log
+
+    def reply(self, code, body=b"", ctype="text/plain"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def authorized(self):
+        got = self.headers.get("Authorization", "")
+        if not got.startswith("Bearer ") or not hmac.compare_digest(got[7:].strip().encode(), TOKEN):
+            self.reply(401, b"bad token\n")
+            self.close_connection = True
+            return False
+        return True
+
+    def key(self):
+        m = KEY.match(self.path)
+        if not m:
+            self.reply(404, b"not found\n")
+            return None
+        return m.group(1)
+
+    def do_GET(self):
+        if not self.authorized():
+            return
+        if self.path == "/stats":
+            return self.reply(200, json.dumps(STORE.stats()).encode(), "application/json")
+        if self.path == "/keys":
+            return self.reply(200, STORE.prefixes(), "application/octet-stream")
+        key = self.key()
+        if key is None:
+            return
+        found = STORE.open(key)
+        if found is None:
+            return self.reply(404, b"not cached\n")
+        f, size = found
+        with f:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(size))
+            self.end_headers()
+            if self.command != "HEAD":
+                shutil.copyfileobj(f, self.wfile, 256 * 1024)
+
+    do_HEAD = do_GET
+
+    def do_PUT(self):
+        if not self.authorized():
+            return
+        key = self.key()
+        if key is None:
+            return
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            self.close_connection = True
+            return self.reply(411, b"Content-Length needed\n")
+        if length <= 0 or length > MAX_ITEM or length > MAX_BYTES:
+            self.close_connection = True
+            return self.reply(413, b"too large\n")
+        body = self.rfile.read(length)
+        if len(body) != length:
+            self.close_connection = True
+            return self.reply(400, b"short body\n")
+        if shutil.disk_usage(DIR).free < MIN_FREE + length:
+            return self.reply(507, b"disk nearly full\n")
+        try:
+            STORE.put(key, body)
+        except OSError as e:
+            print("store failed: %s" % type(e).__name__, flush=True)
+            return self.reply(500, b"store failed\n")
+        self.reply(204)
+
+    def do_POST(self):
+        self.close_connection = True
+        self.reply(405, b"not allowed\n")
+    do_DELETE = do_PATCH = do_POST
+
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    request_queue_size = 64
+
+
+if __name__ == "__main__":
+    if len(TOKEN) < 16:
+        sys.exit("KOMAHON_HOME_CACHE_TOKEN is missing or shorter than 16 characters")
+    STORE.load()
+    print("komahon home cache on 127.0.0.1:%d" % PORT, flush=True)
+    Server(("127.0.0.1", PORT), Handler).serve_forever()
