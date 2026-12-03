@@ -254,8 +254,8 @@ def dashboard(query):
     ops = "".join("<tr><td>%s</td><td class=n>%d</td></tr>" % (e(ops_names.get(k, k)), v) for k, v in s["ops"].most_common(12))
     opscard = card("What the app asked for", '<details><summary>show request types</summary><table class="t">%s</table></details>' % ops,
                    "Every operation of every request counts once; one screen of the app sends several.")
-    return layout("Dashboard", "/", '<header class="top"><h1>Hello eldo ♡ <small>how is everyone doing</small></h1><div class="chips">%s</div></header>'
-                  '<div class="tiles">%s</div><div class="grid">%s%s%s%s%s</div>' % (rng, tiles, charts, sources, installs, top, opscard), None), None
+    return layout("Dashboard", "/", '<header class="top"><h1>Hello %s ♡ <small>how is everyone doing</small></h1><div class="chips">%s</div></header>'
+                  '<div class="tiles">%s</div><div class="grid">%s%s%s%s%s</div>' % (e(USER), rng, tiles, charts, sources, installs, top, opscard), None), None
 
 
 def pill(name, state):
