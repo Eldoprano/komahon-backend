@@ -1,0 +1,36 @@
+[Unit]
+Description=KomaHon admin site (login, usage charts, Suwayomi controls)
+After=network.target suwayomi.service
+
+[Service]
+User=komahon-admin
+Group=komahon-admin
+# Reads the Suwayomi login copy at /etc/komahon/suwayomi-server.conf (root:komahon-gate 0640).
+SupplementaryGroups=komahon-gate
+EnvironmentFile=/etc/komahon/admin.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 /opt/komahon-admin/komahon_admin.py
+Restart=on-failure
+RestartSec=5
+MemoryMax=160M
+CacheDirectory=komahon-admin
+Environment=CACHE_DIR=/var/cache/komahon-admin
+# Jobs are requested by creating a file here; komahon-admin-trigger.path (root) picks it up.
+ReadWritePaths=/run/komahon-triggers
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

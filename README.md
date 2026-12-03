@@ -337,6 +337,8 @@ Reference deployment: a Debian VPS with 2 GB RAM. The app's docs
   (a hash with a salt that lives only in memory and changes daily; no
   address is stored), chapters opened, sources browsed, extensions
   installed, image traffic. `komahon-stats [days]` prints them by source.
+  The admin site (`admin/`) matches the stored chapter ids to titles to show the most read manga;
+  nothing beyond these counts is collected for it.
   With `STATS_TOKEN` set (in `/etc/komahon/gate.env`, mode 600) the same
   report is a web page at `/komahon/stats?k=<token>` (`&days=30` for more).
   `GET /komahon/v1/chapter/<id>/pages` gives the address of each page image
@@ -517,3 +519,37 @@ readers ask, and never faster than a few a second per source.
 
 History: `login/` and `backup/` added 2026-11-29; `logs/` started in the author's website backend (2026-11-29);
 `suwayomi/` moved here from the app repository's `tools/suwayomi-vps/`.
+
+## admin/: admin site
+
+A small web app for the server owner: login page, charts of the anonymous
+daily counts (readers, chapters, images, traffic, list requests per source,
+extension installs, most read manga with covers), and controls for the shared
+Suwayomi (install, update and remove extensions, extension repositories,
+service status, run the update/trim jobs, restart Suwayomi). Python standard
+library plus `python3-bcrypt`; about 30 MB of RAM.
+
+- `komahon_admin.py` + `kh_charts.py` + `kh_data.py` + `static/`: the service,
+  copied to `/opt/komahon-admin/`. Charts are inline SVG drawn on the server.
+- `komahon-admin.service`: own user `komahon-admin` (member of the group that
+  can read the Suwayomi login copy), hardened (no new privileges, read-only
+  file system, private tmp, no capabilities).
+- Settings in `/etc/komahon/admin.env`, see `config.example.env`. The bcrypt
+  password hash (for example from `caddy hash-password`) goes in
+  `/etc/komahon/admin-hash`, `root:komahon-admin` mode 640.
+- Login: one user, password checked with bcrypt, a random 12 hour session
+  cookie (`HttpOnly`, `Secure`, `SameSite=Strict`), a CSRF token on every
+  POST, 5 failed logins per address in 10 minutes lock that address, and
+  every failure anywhere slows all login answers a little.
+- Jobs: under `NoNewPrivileges` the site cannot use sudo, so it creates an
+  empty file in `/run/komahon-triggers/` (`komahon-admin.tmpfiles`);
+  `komahon-admin-trigger.path` starts `komahon-admin-trigger`, a root script
+  that knows exactly three jobs (update extensions, trim extensions, restart
+  Suwayomi) and ignores everything else.
+- `Caddyfile.example`: the reverse proxy block, plus an optional second host
+  that shows Suwayomi's own web UI behind the same login (`forward_auth` to
+  `/auth`; Caddy adds Suwayomi's Basic login from `SUWAYOMI_BASIC`, set in a
+  root-only file loaded by `caddy-suwayomi-ui.dropin.conf`, never in the
+  Caddyfile).
+- A "list request" in the charts is one page of results of a source, not a
+  person: scrolling, searching and changing a filter each count.

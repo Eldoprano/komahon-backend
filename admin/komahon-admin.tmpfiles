@@ -1,0 +1,2 @@
+# /etc/tmpfiles.d/komahon-admin.conf
+d /run/komahon-triggers 0700 komahon-admin komahon-admin -

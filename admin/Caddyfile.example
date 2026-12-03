@@ -1,0 +1,26 @@
+# Only the admin blocks; keep the rest of your Caddyfile as it is.
+admin.example.org {
+	encode gzip
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy same-origin
+		X-Robots-Tag noindex
+	}
+	@auth path /auth
+	respond @auth 404
+	reverse_proxy 127.0.0.1:4580
+}
+
+# Optional: the Suwayomi web UI behind the same login. Caddy adds Suwayomi's Basic login itself.
+# Put  SUWAYOMI_BASIC=<base64 of user:password>  in a root-only file named by
+# caddy-suwayomi-ui.dropin.conf (EnvironmentFile=), never in this file.
+ui.admin.example.org {
+	header X-Robots-Tag noindex
+	forward_auth 127.0.0.1:4580 {
+		uri /auth
+	}
+	reverse_proxy 127.0.0.1:4567 {
+		header_up Authorization "Basic {env.SUWAYOMI_BASIC}"
+		header_up -Cookie
+	}
+}

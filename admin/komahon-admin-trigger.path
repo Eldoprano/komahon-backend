@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for jobs requested by the KomaHon admin site
+
+[Path]
+PathExistsGlob=/run/komahon-triggers/*
+MakeDirectory=no
+
+[Install]
+WantedBy=multi-user.target
