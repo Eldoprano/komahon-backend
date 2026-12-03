@@ -163,7 +163,7 @@ def job_refresh():
 
 
 # ---------- HTML ----------
-NAV = (("/", "Dashboard", "♡"), ("/extensions", "Extensions", "✿"), ("/repos", "Repos", "❀"), ("/server", "Server", "☁"))
+NAV = (("/", "Dashboard", "▦"), ("/extensions", "Extensions", "▤"), ("/repos", "Repos", "▣"), ("/server", "Server", "▥"))
 
 
 def layout(title, active, body, sess=None):
@@ -171,9 +171,9 @@ def layout(title, active, body, sess=None):
     nav = "".join('<a href="%s" class="%s"><span class="ic">%s</span>%s</a>' % (h, "on" if h == active else "", i, n) for h, n, i in NAV)
     ui = ('<a class="btn ghost wide" href="%s" target="_blank" rel="noopener">Open Suwayomi ↗</a>' % e(UI_URL)) if UI_URL else ""
     return """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex"><meta name="csrf" content="%s"><title>%s · admin · makes moe</title>
+<meta name="robots" content="noindex"><meta name="csrf" content="%s"><title>%s · KomaHon admin</title>
 <link rel="icon" href="/static/favicon.svg"><link rel="stylesheet" href="/static/style.css"><script src="/static/theme.js"></script></head>
-<body><div class="shell"><aside class="side"><div class="brand">admin <small>· makes moe</small> ♡</div><nav>%s</nav>
+<body><div class="shell"><aside class="side"><div class="brand">🐮 KomaHon <small>admin</small></div><nav>%s</nav>
 <div class="side-foot">%s<div class="row"><button class="btn ghost" id="theme" type="button" title="Switch theme">◐ theme</button>
 <form method="post" action="/logout"><input type="hidden" name="csrf" value="%s"><button class="btn ghost" type="submit">log out</button></form></div></div></aside>
 <main class="main"><div id="banner" class="banner" hidden></div>%s</main></div>
@@ -183,14 +183,14 @@ def layout(title, active, body, sess=None):
 
 def login_page(msg="", next_url=""):
     return """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex"><title>admin · makes moe</title><link rel="icon" href="/static/favicon.svg">
+<meta name="robots" content="noindex"><title>KomaHon admin</title><link rel="icon" href="/static/favicon.svg">
 <link rel="stylesheet" href="/static/style.css"><script src="/static/theme.js"></script></head>
 <body class="login-body"><form class="login card" method="post" action="/login" autocomplete="on">
-<div class="face">(ᵔᴥᵔ)</div><h1>admin <small>· makes moe</small></h1><p class="muted">Hello you ♡ please tell me who you are.</p>
+<div class="face">🐮</div><h1>KomaHon <small>admin</small></h1><p class="muted">Sign in to continue.</p>
 %s<label>name<input name="user" autocomplete="username" required autofocus></label>
 <label>password<input name="password" type="password" autocomplete="current-password" required></label>
 <input type="hidden" name="form" value="%s"><input type="hidden" name="next" value="%s">
-<button class="btn big" type="submit">come in ✿</button><p class="tiny muted">tiny server, big feelings</p></form></body></html>""" % (
+<button class="btn big" type="submit">Sign in</button></form></body></html>""" % (
         ('<p class="err">%s</p>' % e(msg)) if msg else "", e(AUTH.form_token()), e(next_url))
 
 
@@ -249,14 +249,14 @@ def dashboard(query):
                    "Chapter ids from the anonymous counts, matched to titles here. Titles with fewer than %d chapters are hidden." % MIN_SHOWN, "wide")
     else:
         top = card("Most read manga", '<div class="chart-empty">%s</div>' % (
-            "Nothing read often enough to show yet ( ˘▽˘)" if s["names_ok"] else "Suwayomi is not answering, so no titles (・_・;)"), "", "wide")
+            "Nothing read often enough to show yet" if s["names_ok"] else "Suwayomi is not answering, so no titles"), "", "wide")
     ops_names = {"fetchSourceManga": "result pages (browse/search)", "fetchMangaAndChapters": "manga details + chapters",
                  "fetchChapterPages": "chapter opened", "updateExtension": "extension installs/updates", "covers": "cover lookups",
                  "mangas": "manga list lookups", "manga": "manga lookups", "chapters": "chapter lookups", "pages": "page lookups"}
     ops = "".join("<tr><td>%s</td><td class=n>%d</td></tr>" % (e(ops_names.get(k, k)), v) for k, v in s["ops"].most_common(12))
     opscard = card("What the app asked for", '<details><summary>show request types</summary><table class="t">%s</table></details>' % ops,
                    "Every operation of every request counts once; one screen of the app sends several.")
-    return layout("Dashboard", "/", '<header class="top"><h1>Hello %s ♡ <small>how is everyone doing</small></h1><div class="chips">%s</div></header>'
+    return layout("Dashboard", "/", '<header class="top"><h1>Dashboard <small>%s</small></h1><div class="chips">%s</div></header>'
                   '<div class="tiles">%s</div><div class="grid">%s%s%s%s%s</div>' % (e(USER), rng, tiles, charts, sources, installs, top, opscard), None), None
 
 
@@ -292,7 +292,7 @@ def server_page():
             tile("Sources", g["sources"], "available"), tile("Library", g["library"], "in the library"),
             tile("Downloads", g["dl_queue"], "queued · %s" % g["dl_state"].lower()))))
     except data.SuwayomiError as err:
-        glance = '<p class="err">%s (・_・;)</p>' % e(err)
+        glance = '<p class="err">%s</p>' % e(err)
 
     def last(unit, what):
         p = data.unit_info(unit)
@@ -306,7 +306,7 @@ def server_page():
 <div class="act"><b>Restart Suwayomi</b><span class="muted">readers wait a minute while it starts again</span><button class="btn danger" data-act="/api/server/trigger" data-name="restart-suwayomi" data-confirm="Restart Suwayomi? Everyone using the server is interrupted for a minute.">restart</button></div></div>""" % (
         e(last("suwayomi-update-extensions.service", "")), e(last("suwayomi-trim-extensions.service", "")))
     ui = ('<p><a class="btn" href="%s" target="_blank" rel="noopener">Open Suwayomi web UI ↗</a></p>' % e(UI_URL)) if UI_URL else ""
-    body = ('<header class="top"><h1>Server <small>keeping the lights on ✿</small></h1></header><div class="grid">%s%s%s%s</div>' % (
+    body = ('<header class="top"><h1>Server <small>status</small></h1></header><div class="grid">%s%s%s%s</div>' % (
         card("Services", '<div class="pills">%s</div>' % pills, "", "wide"), card("This machine", up + '<div class="gauges">%s</div>' % gauges),
         card("Suwayomi at a glance", glance + ui, "", "wide"), card("Jobs", buttons, "These run on the server as the same units the timers use.")))
     return layout("Server", "/server", body, None), None
@@ -319,7 +319,7 @@ def ext_page(query):
         exts = data.CACHE.get("extlist", 30, lambda: data.gql(
             "{extensions{nodes{pkgName name lang versionName isInstalled hasUpdate isObsolete isNsfw}}}")["extensions"]["nodes"])
     except data.SuwayomiError as err:
-        return layout("Extensions", "/extensions", '<header class="top"><h1>Extensions</h1></header><p class="err">%s (・_・;)</p>' % e(err), None), None
+        return layout("Extensions", "/extensions", '<header class="top"><h1>Extensions</h1></header><p class="err">%s</p>' % e(err), None), None
     inst = sorted((x for x in exts if x["isInstalled"]), key=lambda x: (not x["hasUpdate"], x["name"].lower()))
     avail = [x for x in exts if not x["isInstalled"] and (not q or q.lower() in x["name"].lower() or q.lower() in x["pkgName"].lower() or q.lower() == x["lang"].lower())]
     avail.sort(key=lambda x: x["name"].lower())
@@ -339,7 +339,7 @@ def ext_page(query):
         e(x["name"]), e(x["pkgName"]), badges(x), e(x["versionName"]), e(x["pkgName"]), e(x["name"])) for x in shown)
     pager = "".join('<a class="chip %s" href="/extensions?q=%s&page=%d">%d</a>' % ("on" if p == page else "", urllib.parse.quote(q), p, p)
                     for p in range(max(1, page - 3), min(pages, page + 3) + 1))
-    top = ('<header class="top"><h1>Extensions <small>little helpers ✿</small></h1><div class="chips">'
+    top = ('<header class="top"><h1>Extensions <small>installed sources</small></h1><div class="chips">'
            '<button class="btn" data-act="/api/ext/updateall" data-confirm="Update all %d extensions that have an update?" %s>update all (%d)</button> '
            '<button class="btn ghost" data-act="/api/ext/refresh" data-confirm="Fetch the extension list from the repositories again? This takes a little while.">refresh list</button></div></header>') % (
         nupd, "" if nupd else "disabled", nupd)
@@ -348,7 +348,7 @@ def ext_page(query):
         card("Available (%d)" % len(avail),
              '<form class="search" method="get" action="/extensions"><input name="q" value="%s" placeholder="search by name or language code…" maxlength="60"><button class="btn" type="submit">search</button></form>'
              '<table class="t ext"><tr><th>name</th><th>tags</th><th>version</th><th></th></tr>%s</table><div class="chips pager">%s</div>' % (
-                 e(q), arows or "<tr><td colspan=4 class=muted>Nothing matches (・_・;)</td></tr>", pager), "", "wide"))
+                 e(q), arows or "<tr><td colspan=4 class=muted>Nothing matches</td></tr>", pager), "", "wide"))
     return layout("Extensions", "/extensions", body, None), None
 
 
@@ -356,9 +356,9 @@ def repos_page():
     try:
         repos = data.gql("{settings{extensionRepos}}")["settings"]["extensionRepos"]
     except data.SuwayomiError as err:
-        return layout("Repos", "/repos", '<header class="top"><h1>Repos</h1></header><p class="err">%s (・_・;)</p>' % e(err), None), None
+        return layout("Repos", "/repos", '<header class="top"><h1>Repos</h1></header><p class="err">%s</p>' % e(err), None), None
     rows = "".join('<tr><td class="url">%s</td><td class="end"><button class="btn ghost danger" data-act="/api/repo/remove" data-url="%s" data-confirm="Remove this repository?">remove</button></td></tr>' % (e(r), e(r)) for r in repos)
-    body = ('<header class="top"><h1>Repos <small>where extensions come from ❀</small></h1></header><div class="grid">%s%s</div>' % (
+    body = ('<header class="top"><h1>Repos <small>extension sources</small></h1></header><div class="grid">%s%s</div>' % (
         card("Extension repositories (%d)" % len(repos), '<table class="t">%s</table>' % (rows or "<tr><td class=muted>None.</td></tr>"), "", "wide"),
         card("Add one", '<form class="search" id="repo-add"><input name="url" placeholder="https://…/index.min.json" maxlength="300" required>'
              '<button class="btn" type="submit" data-confirm="Add this repository? Extensions from it can be installed by every reader.">add</button></form>',
@@ -467,13 +467,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(200, JOBS)
             pages = {"/": lambda: dashboard(q), "/extensions": lambda: ext_page(q), "/repos": repos_page, "/server": server_page}
             if path not in pages:
-                return self.send(404, layout("Lost", "", '<div class="card lost"><div class="face">(´･ω･`)?</div><p>Nothing lives here.</p><a class="btn" href="/">back home</a></div>', sess))
+                return self.send(404, layout("Lost", "", '<div class="card lost"><div class="face">404</div><p>Page not found.</p><a class="btn" href="/">Back to the dashboard</a></div>', sess))
             _cur.sess = sess
             body, _ = pages[path]()
             self.send(200, body)
         except Exception as err:
             print("page error:", repr(err), flush=True)
-            self.send(500, "Something went wrong (；′⌒`)")
+            self.send(500, "Something went wrong")
 
     def static(self, name):
         if not re.fullmatch(r"[a-z0-9.]+", name) or name not in os.listdir(STATIC):
@@ -531,17 +531,17 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.json(200, self.action(path, form))
         except (data.SuwayomiError, ValueError) as err:
-            self.json(200, {"ok": False, "msg": "%s (・_・;)" % err})
+            self.json(200, {"ok": False, "msg": err})
         except Exception as err:
             print("action error:", repr(err), flush=True)
-            self.json(500, {"ok": False, "msg": "That did not work (；′⌒`)"})
+            self.json(500, {"ok": False, "msg": "That did not work"})
 
     def login(self, form):
         ip = self.client_ip()
         g = lambda k: (form.get(k) or [""])[0][:200]
         time.sleep(AUTH.slowdown())
         if AUTH.locked(ip):
-            return self.send(429, login_page("Too many tries from your address. Please wait ten minutes ( ˘︹˘ )"), headers=[("Retry-After", "600")])
+            return self.send(429, login_page("Too many tries from your address. Please wait ten minutes."), headers=[("Retry-After", "600")])
         if not AUTH.form_ok(g("form")):
             return self.send(400, login_page("That form expired, please try again."))
         if check_password(g("user"), g("password")):
@@ -553,7 +553,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.redirect(nxt if ok_next else "/", [self.cookie(token, SESSION_SECONDS)])
         AUTH.failed(ip)
         print("login failed from", ip, flush=True)
-        self.send(401, login_page("That did not match (；ω；) try again?"))
+        self.send(401, login_page("Wrong name or password."))
 
     def action(self, path, f):
         s = lambda k, n=300: str(f.get(k, ""))[:n]
@@ -564,7 +564,7 @@ class Handler(BaseHTTPRequestHandler):
                 return {"ok": False, "msg": "bad request"}
             data.gql("mutation($p:String!){updateExtension(input:{id:$p,patch:{%s:true}}){extension{pkgName}}}" % name, {"p": pkg}, timeout=180)
             data.CACHE.drop("extlist")
-            return {"ok": True, "msg": "%s done ✿" % name, "reload": True}
+            return {"ok": True, "msg": "%s done" % name, "reload": True}
         if path == "/api/ext/updateall":
             return {"ok": True, "msg": "updating in the background…" if start_job("update-all", job_update_all) else "already running", "poll": True}
         if path == "/api/ext/refresh":
@@ -579,10 +579,10 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 repos = [r for r in repos if r != url]
             data.gql("mutation($r:[String!]!){setSettings(input:{settings:{extensionRepos:$r}}){settings{extensionRepos}}}", {"r": repos})
-            return {"ok": True, "msg": "saved ❀", "reload": True}
+            return {"ok": True, "msg": "saved", "reload": True}
         if path == "/api/server/trigger":
             data.trigger(s("name", 40))
-            return {"ok": True, "msg": "asked the server to do it, give it a moment ♡"}
+            return {"ok": True, "msg": "requested; this can take a moment"}
         return {"ok": False, "msg": "unknown action"}
 
 

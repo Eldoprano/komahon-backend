@@ -42,7 +42,7 @@ On the machine that will be the server:
 
 ```text
 Set up a KomaHon server on this machine. Clone
-https://github.com/Eldoprano/komahon-backend (or use my copy) and follow
+https://github.com/Eldoprano/komahon-backend (or use your copy) and follow
 selfhost/README.md. Check first that Docker with the Compose plugin is
 installed and running; if not, tell me how to install it and wait. Run
 selfhost/setup.sh, check that the server answers, then tell me the address,
@@ -626,7 +626,7 @@ skip the server, and so do covers. That leaves it lists, details and page
 lists, of which the gate passes each on once an hour or less however many
 readers ask, and never faster than a few a second per source.
 
-History: `login/` and `backup/` added 2026-11-29; `logs/` started in the author's website backend (2026-11-29);
+History: `login/` and `backup/` added 2026-11-29; `logs/` started in a separate website backend (2026-11-29);
 `suwayomi/` moved here from the app repository's `tools/suwayomi-vps/`.
 
 ## admin/: admin site

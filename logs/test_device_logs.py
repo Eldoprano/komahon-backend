@@ -5,7 +5,7 @@ Prints each check as it passes and writes them to test-device-logs-results.json 
 
 hub_logs.js reads the hub's sign-in cookie through the website's hub_lib.js.
 Without HUB_HOOKS_DIR a stub with the same superuserFromGate() is used; with
-it (e.g. ~/Projects/vps-observatory/backend-v3/vps-snapshot-2026-11-29/pb_hooks)
+it (e.g. a checkout of the website backend's pb_hooks)
 the real one is.
 """
 import json, pathlib, shutil, sqlite3, subprocess, sys, tempfile, time, urllib.error, urllib.request

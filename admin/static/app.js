@@ -34,7 +34,7 @@
         else if (btn) btn.disabled = false;
         if (j.ok && j.poll) poll();
       })
-      .catch(function (e) { if (e.message !== "login") { say("That did not work (；′⌒`)", true); if (btn) btn.disabled = false; } });
+      .catch(function (e) { if (e.message !== "login") { say("That did not work", true); if (btn) btn.disabled = false; } });
   }
 
   function poll() {
