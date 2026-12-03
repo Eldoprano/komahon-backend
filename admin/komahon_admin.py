@@ -173,7 +173,7 @@ def layout(title, active, body, sess=None):
     return """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex"><meta name="csrf" content="%s"><title>%s · KomaHon admin</title>
 <link rel="icon" href="/static/favicon.svg"><link rel="stylesheet" href="/static/style.css"><script src="/static/theme.js"></script></head>
-<body><div class="shell"><aside class="side"><div class="brand">🐮 KomaHon <small>admin</small></div><nav>%s</nav>
+<body><div class="shell"><aside class="side"><div class="brand">KomaHon <small>admin</small></div><nav>%s</nav>
 <div class="side-foot">%s<div class="row"><button class="btn ghost" id="theme" type="button" title="Switch theme">◐ theme</button>
 <form method="post" action="/logout"><input type="hidden" name="csrf" value="%s"><button class="btn ghost" type="submit">log out</button></form></div></div></aside>
 <main class="main"><div id="banner" class="banner" hidden></div>%s</main></div>
@@ -186,7 +186,7 @@ def login_page(msg="", next_url=""):
 <meta name="robots" content="noindex"><title>KomaHon admin</title><link rel="icon" href="/static/favicon.svg">
 <link rel="stylesheet" href="/static/style.css"><script src="/static/theme.js"></script></head>
 <body class="login-body"><form class="login card" method="post" action="/login" autocomplete="on">
-<div class="face">🐮</div><h1>KomaHon <small>admin</small></h1><p class="muted">Sign in to continue.</p>
+<div class="face">( ˘▽˘)</div><h1>KomaHon <small>admin</small></h1><p class="muted">Sign in to continue.</p>
 %s<label>name<input name="user" autocomplete="username" required autofocus></label>
 <label>password<input name="password" type="password" autocomplete="current-password" required></label>
 <input type="hidden" name="form" value="%s"><input type="hidden" name="next" value="%s">
@@ -249,7 +249,7 @@ def dashboard(query):
                    "Chapter ids from the anonymous counts, matched to titles here. Titles with fewer than %d chapters are hidden." % MIN_SHOWN, "wide")
     else:
         top = card("Most read manga", '<div class="chart-empty">%s</div>' % (
-            "Nothing read often enough to show yet" if s["names_ok"] else "Suwayomi is not answering, so no titles"), "", "wide")
+            "Nothing read often enough to show yet ( ˘▽˘)" if s["names_ok"] else "Suwayomi is not answering, so no titles"), "", "wide")
     ops_names = {"fetchSourceManga": "result pages (browse/search)", "fetchMangaAndChapters": "manga details + chapters",
                  "fetchChapterPages": "chapter opened", "updateExtension": "extension installs/updates", "covers": "cover lookups",
                  "mangas": "manga list lookups", "manga": "manga lookups", "chapters": "chapter lookups", "pages": "page lookups"}
@@ -467,7 +467,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(200, JOBS)
             pages = {"/": lambda: dashboard(q), "/extensions": lambda: ext_page(q), "/repos": repos_page, "/server": server_page}
             if path not in pages:
-                return self.send(404, layout("Lost", "", '<div class="card lost"><div class="face">404</div><p>Page not found.</p><a class="btn" href="/">Back to the dashboard</a></div>', sess))
+                return self.send(404, layout("Lost", "", '<div class="card lost"><div class="face">(・_・;)</div><p>Page not found.</p><a class="btn" href="/">Back to the dashboard</a></div>', sess))
             _cur.sess = sess
             body, _ = pages[path]()
             self.send(200, body)

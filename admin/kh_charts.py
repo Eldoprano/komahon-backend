@@ -34,7 +34,7 @@ def _nice_max(v):
     return 10 * mag
 
 
-def column_chart(points, cls="c-green", fmt=human_num, unit="", integer=True, empty="Nothing yet"):
+def column_chart(points, cls="c-green", fmt=human_num, unit="", integer=True, empty="Nothing yet ( ˘▽˘)"):
     """points: [(label, value)] oldest first. One column per point."""
     if not points or not any(v for _, v in points):
         return '<div class="chart-empty">%s</div>' % _e(empty)
@@ -66,7 +66,7 @@ def column_chart(points, cls="c-green", fmt=human_num, unit="", integer=True, em
     return "".join(out)
 
 
-def bar_chart(rows, cls="c-blue", fmt=human_num, empty="Nothing yet"):
+def bar_chart(rows, cls="c-blue", fmt=human_num, empty="Nothing yet ( ˘▽˘)"):
     """rows: [(label, value)] largest first. Horizontal bars."""
     rows = [(l, v) for l, v in rows if v]
     if not rows:
