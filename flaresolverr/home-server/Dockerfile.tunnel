@@ -1,0 +1,4 @@
+FROM alpine:3.20
+RUN apk add --no-cache openssh-client-default && adduser -D -u 10001 tunnel
+USER tunnel
+ENTRYPOINT ["/usr/bin/ssh"]

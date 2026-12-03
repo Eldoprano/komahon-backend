@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""FlareSolverr front door for Suwayomi (127.0.0.1:8191).
+
+Each request goes first to the home server's FlareSolverr (reverse SSH port on
+127.0.0.1:8193), whose Chrome leaves through this server, so Cloudflare sees this
+server's address. If the home route is down (health probe fails or the call breaks
+before an answer), the request goes to the local on-demand FlareSolverr
+(127.0.0.1:8194, started by flaresolverr.socket).
+
+On the home route the JSON body gets "proxy": {"url": HOME_PROXY_URL}; every other
+field (cookies, session, maxTimeout, ...) is passed through unchanged. FlareSolverr
+ignores "proxy" on a request that names a session (the session's Chrome was started
+earlier), so for those the router first sends sessions.create with the proxy. That is
+a no-op when the session exists. Without it a session would start without the proxy
+and, on the home server (no other way out), could not reach anything.
+Only the Python standard library.
+"""
+import http.client
+import json
+import os
+import socket
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+LISTEN = ("127.0.0.1", int(os.environ.get("ROUTER_PORT", "8191")))
+HOME = ("127.0.0.1", int(os.environ.get("HOME_PORT", "8193")))
+LOCAL = ("127.0.0.1", int(os.environ.get("LOCAL_PORT", "8194")))
+HOME_PROXY_URL = os.environ.get("HOME_PROXY_URL", "socks5://172.29.77.2:1080")
+PROBE_TIMEOUT = float(os.environ.get("PROBE_TIMEOUT", "3"))
+CONNECT_TIMEOUT = float(os.environ.get("CONNECT_TIMEOUT", "2"))
+NEG_CACHE = float(os.environ.get("NEG_CACHE", "5"))
+LOCAL_START_GRACE = 100  # seconds for the cold start of the local Chrome
+MAX_BODY = 1 << 20
+
+home_slots = threading.Semaphore(int(os.environ.get("HOME_SLOTS", "2")))
+local_slots = threading.Semaphore(1)  # the small server runs one browser at a time
+_down_until = 0.0
+_lock = threading.Lock()
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def probe_home():
+    """True if the home FlareSolverr answers GET / through the tunnel right now."""
+    global _down_until
+    if time.monotonic() < _down_until:
+        return False
+    ok = False
+    try:
+        c = http.client.HTTPConnection(HOME[0], HOME[1], timeout=CONNECT_TIMEOUT)
+        c.connect()
+        c.sock.settimeout(PROBE_TIMEOUT)
+        c.request("GET", "/")
+        r = c.getresponse()
+        ok = r.status == 200 and b"ready" in r.read(4096).lower()
+        c.close()
+    except (OSError, http.client.HTTPException):
+        ok = False
+    if not ok:
+        with _lock:
+            _down_until = time.monotonic() + NEG_CACHE
+    return ok
+
+
+def forward(addr, method, path, headers, body, read_timeout):
+    c = http.client.HTTPConnection(addr[0], addr[1], timeout=CONNECT_TIMEOUT)
+    c.connect()
+    c.sock.settimeout(read_timeout)
+    c.request(method, path, body=body, headers=headers)
+    r = c.getresponse()
+    data = r.read()
+    out = (r.status, r.getheader("Content-Type", "application/json"), data)
+    c.close()
+    return out
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"  # one request per connection
+    server_version = "komahon-router"
+
+    def log_message(self, *a):
+        pass
+
+    def reply(self, status, ctype, data, route):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Solver-Route", route)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def handle_any(self):
+        t0 = time.monotonic()
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > MAX_BODY:
+            return self.reply(413, "text/plain", b"too large", "none")
+        body = self.rfile.read(n) if n else b""
+        obj = None
+        max_timeout = 60.0
+        host = "-"
+        if body and self.headers.get("Content-Type", "").startswith("application/json"):
+            try:
+                obj = json.loads(body)
+                if isinstance(obj, dict):
+                    max_timeout = float(obj.get("maxTimeout") or 60000) / 1000.0
+                    host = urlsplit(str(obj.get("url") or "")).hostname or "-"
+                else:
+                    obj = None
+            except ValueError:
+                obj = None
+        cmd = obj.get("cmd") if obj else self.command
+        ctype = self.headers.get("Content-Type", "application/json")
+
+        # 1. home server
+        if probe_home():
+            try:
+                hbody = body
+                if obj is not None:
+                    o = dict(obj)
+                    o["proxy"] = {"url": HOME_PROXY_URL}
+                    hbody = json.dumps(o).encode()
+                hdr = {"Content-Type": ctype}
+                if hbody:
+                    hdr["Content-Length"] = str(len(hbody))
+                with home_slots:
+                    sess = obj.get("session") if obj is not None else None
+                    if sess and obj.get("cmd") != "sessions.create":
+                        mk = json.dumps({"cmd": "sessions.create", "session": sess,
+                                         "proxy": {"url": HOME_PROXY_URL}}).encode()
+                        forward(HOME, "POST", self.path,
+                                {"Content-Type": "application/json",
+                                 "Content-Length": str(len(mk))}, mk, 90)
+                    st, ct, data = forward(HOME, self.command, self.path, hdr, hbody or None,
+                                           max_timeout + 30)
+                log(f"home {cmd} {host} -> {st} in {time.monotonic() - t0:.1f}s")
+                return self.reply(st, ct, data, "home")
+            except (OSError, http.client.HTTPException) as e:
+                log(f"home {cmd} {host} failed ({type(e).__name__}), falling back")
+                global _down_until
+                with _lock:
+                    _down_until = time.monotonic() + NEG_CACHE
+        else:
+            log(f"home down, using local for {cmd} {host}")
+
+        # 2. local on-demand FlareSolverr
+        try:
+            hdr = {"Content-Type": ctype}
+            if body:
+                hdr["Content-Length"] = str(len(body))
+            with local_slots:
+                st, ct, data = forward(LOCAL, self.command, self.path, hdr, body or None,
+                                       max_timeout + LOCAL_START_GRACE)
+            log(f"local {cmd} {host} -> {st} in {time.monotonic() - t0:.1f}s")
+            return self.reply(st, ct, data, "local")
+        except (OSError, http.client.HTTPException) as e:
+            log(f"local {cmd} {host} failed ({type(e).__name__})")
+            msg = json.dumps({"status": "error", "message": "no solver reachable"}).encode()
+            return self.reply(502, "application/json", msg, "none")
+
+    do_GET = do_POST = do_DELETE = handle_any
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 16
+    allow_reuse_address = True
+
+
+if __name__ == "__main__":
+    log(f"router on {LISTEN[0]}:{LISTEN[1]}, home {HOME[0]}:{HOME[1]}, local {LOCAL[0]}:{LOCAL[1]}")
+    Server(LISTEN, Handler).serve_forever()

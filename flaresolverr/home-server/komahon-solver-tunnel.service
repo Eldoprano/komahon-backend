@@ -1,0 +1,32 @@
+[Unit]
+Description=SSH tunnel to the VPS: Chrome's only way out (SOCKS) and the VPS's way in (reverse port)
+After=komahon-solver-flaresolverr.service
+Requires=komahon-solver-flaresolverr.service
+After=docker.service network-online.target
+
+[Service]
+EnvironmentFile=/etc/komahon-solver/solver.env
+ExecStartPre=-/usr/bin/docker rm -f komahon-solver-tunnel
+# Two networks: the internal one (SOCKS for FlareSolverr, reverse port target) and the
+# default bridge (the SSH connection to the VPS).
+ExecStartPre=/usr/bin/docker create --name komahon-solver-tunnel \
+  --network komahon-solver-net --ip 172.29.77.2 \
+  --read-only --cap-drop ALL --security-opt no-new-privileges --memory 64m --pids-limit 32 \
+  -v /etc/komahon-solver/ssh/id_ed25519:/key:ro \
+  -v /etc/komahon-solver/ssh/known_hosts:/known_hosts:ro \
+  komahon-solver-tunnel:local \
+  -N -i /key -o IdentitiesOnly=yes -o UserKnownHostsFile=/known_hosts -o StrictHostKeyChecking=yes \
+  -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+  -o ExitOnForwardFailure=yes \
+  -D 172.29.77.2:1080 -R 127.0.0.1:8193:172.29.77.3:8191 \
+  -p ${SOLVER_VPS_PORT} solver@${SOLVER_VPS_HOST}
+ExecStartPre=/usr/bin/docker network connect bridge komahon-solver-tunnel
+ExecStart=/usr/bin/docker start -a komahon-solver-tunnel
+ExecStop=/usr/bin/docker stop -t 5 komahon-solver-tunnel
+Restart=always
+RestartSec=5
+# Never give up restarting after quick failures.
+StartLimitIntervalSec=0
+
+[Install]
+WantedBy=multi-user.target

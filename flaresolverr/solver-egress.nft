@@ -1,0 +1,12 @@
+table inet komahon_solver_egress
+delete table inet komahon_solver_egress
+table inet komahon_solver_egress {
+  chain out {
+    type filter hook output priority 0; policy accept;
+    # The solver user only forwards the home server's Chrome to the public internet:
+    # no loopback services, no private ranges, not this server's own address.
+    meta skuid "solver" ct state new oif "lo" counter reject
+    meta skuid "solver" ct state new ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 127.0.0.0/8, 100.64.0.0/10, SERVER_ADDRESS } counter reject
+    meta skuid "solver" ct state new ip6 daddr { ::1, fc00::/7, fe80::/10 } counter reject
+  }
+}

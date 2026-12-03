@@ -436,9 +436,11 @@ is too heavy to keep running on a 2 GB server. Here it only runs while it is use
 
 How it fits together:
 
-- `flaresolverr.socket` listens on `127.0.0.1:8191`, the address Suwayomi already
-  uses (`server.flareSolverrUrl`).
-- The first request starts `flaresolverr-proxy.service` (`systemd-socket-proxyd`),
+- `komahon-flaresolverr-router` listens on `127.0.0.1:8191`, the address Suwayomi
+  already uses (`server.flareSolverrUrl`). It tries the home server first (see
+  below) and otherwise hands the request to the local, on-demand FlareSolverr.
+- `flaresolverr.socket` listens on `127.0.0.1:8194` (the router's fallback). The
+  first request starts `flaresolverr-proxy.service` (`systemd-socket-proxyd`),
   which starts `flaresolverr.service` on `127.0.0.1:8192` and waits until it listens
   (about 15 s, so the first request after a pause is slow).
 - The proxy exits after 10 minutes without a connection (`--exit-idle-time`), and
@@ -461,17 +463,79 @@ tar xzf flaresolverr_linux_x64.tar.gz -C /opt && chown -R root:root /opt/flareso
 apt install --no-install-recommends xvfb xauth libatk1.0-0 libatk-bridge2.0-0 libcups2 \
   libxcomposite1 libxdamage1 libatspi2.0-0 libxrandr2 libxkbcommon0 libasound2 \
   libpango-1.0-0 libcairo2 libxfixes3 libdrm2
-cp flaresolverr/*.service flaresolverr/*.socket /etc/systemd/system/
+cp flaresolverr/flaresolverr*.service flaresolverr/komahon-flaresolverr-egress.service /etc/systemd/system/
 cp flaresolverr/flaresolverr-egress.nft /etc/komahon/   # edit the server's own address in it
 systemctl daemon-reload
-systemctl enable --now komahon-flaresolverr-egress.service flaresolverr.socket
+systemctl enable --now komahon-flaresolverr-egress.service
+# then the router and socket: sh flaresolverr/install-vps.sh '<public key>' (see the next section;
+# without a home server, skip the key step and the home-server units, the router falls back at once)
 # egress.nft: tcp dport { 4567, 5432, 8191 }, then: systemctl restart komahon-egress
 # Suwayomi's own server.conf (in its data dir): server.flareSolverrEnabled = true, restart suwayomi
 ```
 
 Test: `curl -X POST -H 'Content-Type: application/json' -d '{"cmd":"request.get","url":"https://nowsecure.nl","maxTimeout":60000}' http://127.0.0.1:8191/v1`.
+The answer carries an `X-Solver-Route: home` or `local` header (use `curl -i`).
 Measured on the 2 GB server: cold start to answer about 18 s, about 500 MB more RAM
 at the peak while Chrome loads a page, back to normal after the idle exit.
+
+### Solving at home, exiting through the server
+
+Cloudflare binds its pass cookie to the address that solved the challenge, and
+Suwayomi fetches from the server. So a spare machine at home (Debian with Docker)
+can run the Chrome, as long as everything Chrome sends leaves through the server.
+
+```
+Suwayomi -> router :8191 --reverse SSH port :8193--> FlareSolverr (home, Docker)
+                                                       | Chrome, SOCKS5 only
+home tunnel container <== SSH (-D SOCKS) ==> server ---+--> manga site
+```
+
+- `home-server/`: two systemd units (system level, started at boot, restarted on
+  failure). `komahon-solver-flaresolverr.service` runs FlareSolverr v3.5.2 in a Docker
+  network created with `--internal` (no gateway): Chrome has no route to the internet
+  and no DNS, so if the tunnel is down, requests fail instead of leaving from the home
+  address. `komahon-solver-tunnel.service` runs a small `ssh` container on that network
+  and on the default bridge: `-D` (SOCKS5, bound to the internal network only) is
+  Chrome's only way out, `-R 127.0.0.1:8193:...` gives the server a way in
+  (`ServerAliveInterval 15`, `ExitOnForwardFailure yes`). Nothing listens on the
+  home machine's own addresses.
+- The server user `solver` has no shell. Its key is `restrict,port-forwarding,
+  permitlisten="127.0.0.1:8193"`, so the reverse port binds only to the server's
+  loopback. `solver-egress.nft` (`komahon-solver-egress.service`) lets it open
+  connections to the public internet only: no loopback services, no private ranges,
+  not the server's own address.
+- `komahon-flaresolverr-router` (stdlib Python, `DynamicUser`, loopback only)
+  asks the home FlareSolverr `GET /` (2 s connect, 3 s read) before each request and
+  falls back to the local one if that fails or the call breaks before an answer; a
+  failed probe is remembered for 5 s. On the home route it adds
+  `"proxy": {"url": "socks5://172.29.77.2:1080"}` and, for requests with a `session`,
+  first sends `sessions.create` with the proxy (FlareSolverr ignores a request's
+  `proxy` on a session that already runs). All other fields pass through.
+  Environment: `HOME_PROXY_URL`, `HOME_PORT`, `LOCAL_PORT`, `PROBE_TIMEOUT`.
+
+Install, home machine (as root; the address is the server's SSH address):
+
+```sh
+SOLVER_VPS_HOST=<server address> sh flaresolverr/home-server/install-home.sh
+# prints the public key and the server's host key fingerprint; compare the latter with
+# `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the server
+```
+
+Install, server (as root, key = the line printed above):
+
+```sh
+sh flaresolverr/install-vps.sh 'ssh-ed25519 AAAA... komahon-solver'
+```
+
+Check: `curl -si -X POST -H 'Content-Type: application/json' -d '{"cmd":"request.get","url":"https://api.ipify.org","maxTimeout":60000}' http://127.0.0.1:8191/v1`
+returns `X-Solver-Route: home` and the server's address as the page content.
+
+Turn the home route off: on the home machine `systemctl disable --now
+komahon-solver-tunnel komahon-solver-flaresolverr` (the router then uses the local
+FlareSolverr within a second; Suwayomi needs no change), or on the server remove the
+key from `/var/lib/solver/.ssh/authorized_keys`. To remove the router entirely: stop
+and disable it, set `ListenStream=127.0.0.1:8191` in `flaresolverr.socket` again.
+Limit: a solve in progress when the tunnel drops is repeated on the local FlareSolverr.
 
 ## homecache/: optional image cache at home
 

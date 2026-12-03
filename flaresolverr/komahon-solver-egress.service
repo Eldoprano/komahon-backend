@@ -1,0 +1,11 @@
+[Unit]
+Description=Egress limits for the solver SSH user (KomaHon)
+After=network-pre.target
+Before=ssh.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/komahon/solver-egress.nft
+ExecStop=/usr/sbin/nft delete table inet komahon_solver_egress
+[Install]
+WantedBy=multi-user.target

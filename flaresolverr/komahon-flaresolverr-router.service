@@ -1,0 +1,37 @@
+[Unit]
+Description=FlareSolverr router: home server first, local on-demand FlareSolverr as fallback
+After=network.target flaresolverr.socket
+Wants=flaresolverr.socket
+
+[Service]
+ExecStart=/usr/local/bin/komahon-flaresolverr-router
+Environment=HOME_PROXY_URL=socks5://172.29.77.2:1080
+DynamicUser=yes
+Restart=always
+RestartSec=2
+MemoryMax=64M
+TasksMax=64
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET
+IPAddressAllow=localhost
+IPAddressDeny=any
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

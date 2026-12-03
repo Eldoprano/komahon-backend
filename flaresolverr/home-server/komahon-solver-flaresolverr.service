@@ -1,0 +1,23 @@
+[Unit]
+Description=FlareSolverr for the VPS (no route to the internet except the SSH tunnel)
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/komahon-solver/solver.env
+# Internal network: no gateway, so Chrome has no way out except through the tunnel container.
+ExecStartPre=/bin/sh -c 'docker network inspect komahon-solver-net >/dev/null 2>&1 || docker network create --internal --subnet 172.29.77.0/28 komahon-solver-net'
+ExecStartPre=-/usr/bin/docker rm -f komahon-flaresolverr
+ExecStart=/usr/bin/docker run --rm --init --name komahon-flaresolverr \
+  --network komahon-solver-net --ip 172.29.77.3 \
+  -e HOST=0.0.0.0 -e PORT=8191 -e HEADLESS=true -e LOG_LEVEL=info -e LOG_HTML=false -e TZ=UTC \
+  --memory 2g --memory-swap 2g --cpus 3 --pids-limit 1024 --shm-size 1g \
+  --security-opt no-new-privileges \
+  ${FLARESOLVERR_IMAGE}
+ExecStop=/usr/bin/docker stop -t 10 komahon-flaresolverr
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
