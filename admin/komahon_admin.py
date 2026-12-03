@@ -238,16 +238,18 @@ def dashboard(query):
                    "How many different readers used one source is not recorded, only the total number of readers per day.", "wide")
     installs = card("Extension installs", ch.bar_chart(s["installs"].most_common(10), "c-yellow"),
                     "Installs the app asked for (including re-installs after trimming).")
-    if s["manga"]:
+    MIN_SHOWN = 10  # k-privacy: a title read this rarely could be one person
+    shown = [m for m in s["manga"] if m["chapters"] >= MIN_SHOWN]
+    if shown:
         items = "".join('<li><img src="/cover/%d" alt="" loading="lazy" width="96" height="136"><div class="mt">%s</div>'
                         '<div class="ms">%s · %d chapter%s</div></li>' % (
                             m["id"], e(m["title"]), e(m["source"]), m["chapters"], "" if m["chapters"] == 1 else "s")
-                        for m in s["manga"][:12])
+                        for m in shown[:12])
         top = card("Most read manga", '<ul class="covers">%s</ul>' % items,
-                   "Chapter ids from the anonymous counts, matched to titles here. Nothing more is collected.", "wide")
+                   "Chapter ids from the anonymous counts, matched to titles here. Titles with fewer than %d chapters are hidden." % MIN_SHOWN, "wide")
     else:
         top = card("Most read manga", '<div class="chart-empty">%s</div>' % (
-            "No chapters opened in this time ( ˘▽˘)" if s["names_ok"] else "Suwayomi is not answering, so no titles (・_・;)"), "", "wide")
+            "Nothing read often enough to show yet ( ˘▽˘)" if s["names_ok"] else "Suwayomi is not answering, so no titles (・_・;)"), "", "wide")
     ops_names = {"fetchSourceManga": "result pages (browse/search)", "fetchMangaAndChapters": "manga details + chapters",
                  "fetchChapterPages": "chapter opened", "updateExtension": "extension installs/updates", "covers": "cover lookups",
                  "mangas": "manga list lookups", "manga": "manga lookups", "chapters": "chapter lookups", "pages": "page lookups"}
