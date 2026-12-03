@@ -1,0 +1,19 @@
+[Unit]
+Description=FlareSolverr on-demand proxy (stops after 10 min without connections)
+Requires=flaresolverr.service
+After=flaresolverr.service
+Requires=flaresolverr.socket
+After=flaresolverr.socket
+
+[Service]
+# One connection at a time: one browser at a time.
+ExecStart=/lib/systemd/systemd-socket-proxyd --exit-idle-time=10min --connections-max=1 127.0.0.1:8192
+DynamicUser=yes
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+MemoryMax=32M

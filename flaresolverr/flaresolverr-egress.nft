@@ -1,0 +1,13 @@
+table inet komahon_flare_egress
+delete table inet komahon_flare_egress
+table inet komahon_flare_egress {
+  chain out {
+    type filter hook output priority 0; policy accept;
+    # Chrome visits arbitrary sites: no private ranges, no other local services.
+    # Loopback: only FlareSolverr's own port and the ephemeral range (chromedriver <-> Chrome).
+    meta skuid "flaresolverr" ct state new oif "lo" tcp dport { 8192, 32768-60999 } accept
+    meta skuid "flaresolverr" ct state new oif "lo" counter reject
+    meta skuid "flaresolverr" ct state new ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 127.0.0.0/8, 100.64.0.0/10, 89.38.135.37 } counter reject
+    meta skuid "flaresolverr" ct state new ip6 daddr { ::1, fc00::/7, fe80::/10 } counter reject
+  }
+}

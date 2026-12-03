@@ -428,6 +428,51 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now suwayomi suwayomi-public-gate suwayomi-jpeg-proxy suwayomi-update-extensions.timer suwayomi-trim-extensions.timer
 ```
 
+## flaresolverr/: Cloudflare-protected sources, on demand
+
+Some sources sit behind Cloudflare. Suwayomi can solve the challenge through
+[FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) (a Chrome), but Chrome
+is too heavy to keep running on a 2 GB server. Here it only runs while it is used.
+
+How it fits together:
+
+- `flaresolverr.socket` listens on `127.0.0.1:8191`, the address Suwayomi already
+  uses (`server.flareSolverrUrl`).
+- The first request starts `flaresolverr-proxy.service` (`systemd-socket-proxyd`),
+  which starts `flaresolverr.service` on `127.0.0.1:8192` and waits until it listens
+  (about 15 s, so the first request after a pause is slow).
+- The proxy exits after 10 minutes without a connection (`--exit-idle-time`), and
+  systemd then stops FlareSolverr (`StopWhenUnneeded`). One connection at a time.
+- `flaresolverr.service`: own user `flaresolverr`, `MemoryHigh=600M`, `MemoryMax=700M`,
+  `MemorySwapMax=400M`, hardened (no new privileges, read-only system, private /tmp).
+- `flaresolverr-egress.nft` (loaded by `komahon-flaresolverr-egress.service`): Chrome
+  opens arbitrary sites, so the `flaresolverr` user cannot reach private ranges, the
+  server's own address, or other local services (only port 8192 and the ephemeral
+  range Chrome and its driver use between themselves).
+- `suwayomi/` egress: add `8191` to the loopback ports of the `suwayomi` user in
+  `/etc/komahon/egress.nft` (only `ct state new`).
+
+Install (as root):
+
+```sh
+useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin flaresolverr
+curl -fLO https://github.com/FlareSolverr/FlareSolverr/releases/download/v3.5.2/flaresolverr_linux_x64.tar.gz
+tar xzf flaresolverr_linux_x64.tar.gz -C /opt && chown -R root:root /opt/flaresolverr   # 750 MB
+apt install --no-install-recommends xvfb xauth libatk1.0-0 libatk-bridge2.0-0 libcups2 \
+  libxcomposite1 libxdamage1 libatspi2.0-0 libxrandr2 libxkbcommon0 libasound2 \
+  libpango-1.0-0 libcairo2 libxfixes3 libdrm2
+cp flaresolverr/*.service flaresolverr/*.socket /etc/systemd/system/
+cp flaresolverr/flaresolverr-egress.nft /etc/komahon/   # edit the server's own address in it
+systemctl daemon-reload
+systemctl enable --now komahon-flaresolverr-egress.service flaresolverr.socket
+# egress.nft: tcp dport { 4567, 5432, 8191 }, then: systemctl restart komahon-egress
+# Suwayomi's own server.conf (in its data dir): server.flareSolverrEnabled = true, restart suwayomi
+```
+
+Test: `curl -X POST -H 'Content-Type: application/json' -d '{"cmd":"request.get","url":"https://nowsecure.nl","maxTimeout":60000}' http://127.0.0.1:8191/v1`.
+Measured on the 2 GB server: cold start to answer about 18 s, about 500 MB more RAM
+at the peak while Chrome loads a page, back to normal after the idle exit.
+
 ## homecache/: optional image cache at home
 
 A spare machine at home (an old laptop) can keep page images for the gate,

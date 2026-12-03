@@ -1,0 +1,11 @@
+[Unit]
+Description=FlareSolverr on demand (front door, loopback only)
+
+[Socket]
+ListenStream=127.0.0.1:8191
+Service=flaresolverr-proxy.service
+# Backlog small: one browser at a time
+Backlog=8
+
+[Install]
+WantedBy=sockets.target
