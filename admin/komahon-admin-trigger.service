@@ -1,0 +1,6 @@
+[Unit]
+Description=Run a job requested by the KomaHon admin site
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/komahon-admin-trigger

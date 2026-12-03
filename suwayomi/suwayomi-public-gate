@@ -198,7 +198,18 @@ class Stats:
                 old = {}
         self.day, self.salt = day, secrets.token_bytes(16)
         self.clients = set()
-        self.clients_before = old.get("clients", 0)  # from before a restart today
+        # The day's salt and client hashes survive a restart, in a private file
+        # next to the counts (mode 600, deleted with old days), so a restart
+        # does not count the same readers twice. The salt is new every day.
+        self.state_path = os.path.join(self.folder, ".clients-" + day) if self.folder else None
+        if self.state_path and os.path.exists(self.state_path):
+            try:
+                st = json.load(open(self.state_path))
+                self.salt = bytes.fromhex(st["salt"])
+                self.clients = {bytes.fromhex(h) for h in st["clients"]}
+            except (OSError, ValueError, KeyError):
+                pass
+        self.clients_before = max(0, old.get("clients", 0) - len(self.clients))  # counted before the hashes were kept
         self.c = {k: collections.Counter(old.get(k, {})) for k in ("ops", "sources", "installs", "chapters") + SITE_COUNTS}
         self.images, self.image_bytes = old.get("images", 0), old.get("image_bytes", 0)
 
@@ -242,6 +253,16 @@ class Stats:
         with open(tmp, "w") as f:
             json.dump(data, f)
         os.replace(tmp, os.path.join(self.folder, self.day + ".json"))
+        fd = os.open(self.state_path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"salt": self.salt.hex(), "clients": [c.hex() for c in self.clients]}, f)
+        os.replace(self.state_path + ".tmp", self.state_path)
+        for name in os.listdir(self.folder):
+            if name.startswith(".clients-") and name != ".clients-" + self.day and not name.endswith(".tmp"):
+                try:
+                    os.remove(os.path.join(self.folder, name))
+                except OSError:
+                    pass
         self.dirty_since = None
 
     def flush_loop(self):

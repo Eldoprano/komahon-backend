@@ -1,0 +1,18 @@
+#!/bin/sh
+# Root-side helper of the admin site: runs the three fixed jobs the site may ask for.
+# The site (unprivileged, no sudo possible under NoNewPrivileges) only creates an empty
+# file with one of these names in /run/komahon-triggers; nothing else is ever read or run.
+D=/run/komahon-triggers
+for n in update-extensions trim-extensions restart-suwayomi; do
+  f="$D/$n"
+  [ -e "$f" ] || [ -L "$f" ] || continue
+  rm -f -- "$f"
+  case "$n" in
+    update-extensions) systemctl start --no-block suwayomi-update-extensions.service ;;
+    trim-extensions)   systemctl start --no-block suwayomi-trim-extensions.service ;;
+    restart-suwayomi)  systemctl restart --no-block suwayomi.service ;;
+  esac
+done
+# anything else dropped there is removed without being looked at
+find "$D" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null
+exit 0
